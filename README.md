@@ -36,6 +36,9 @@ cp .env.example .env
 
 # Installe les dépendances
 make install
+
+# Active les hooks Git (refuse le push de tout fichier *.env)
+make install-hooks
 ```
 
 ### 3. Lancer l'environnement complet
