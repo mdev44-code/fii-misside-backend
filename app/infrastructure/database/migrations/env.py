@@ -21,6 +21,10 @@ target_metadata = Base.metadata
 database_url_sync = os.getenv(
     "DATABASE_URL_SYNC", "postgresql://postgres:password@localhost:5432/fii_misside_db"
 )
+# Compatibilité : accepte l'alias historique « postgres:// » ; psycopg2 gère
+# nativement « sslmode= » dans la query string donc aucune autre conversion.
+if database_url_sync.startswith("postgres://"):
+    database_url_sync = "postgresql://" + database_url_sync[len("postgres://") :]
 config.set_main_option("sqlalchemy.url", database_url_sync)
 
 
