@@ -14,7 +14,7 @@ API REST FastAPI pour la gestion digitale d'une association villageoise.
 | SMS | AfricasTalking |
 | Scheduler | APScheduler (cron jobs) |
 | Tests | pytest + httpx |
-| CI/CD | GitHub Actions → Railway |
+| CI/CD | GitHub Actions (lint + tests) · déploiement Render |
 
 ## Démarrage rapide
 
