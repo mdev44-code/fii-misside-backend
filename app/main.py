@@ -19,7 +19,10 @@ async def lifespan(app: FastAPI):
 
     from app.infrastructure.scheduler.jobs import start_scheduler
 
-    start_scheduler()
+    if settings.enable_scheduler:
+        start_scheduler()
+    else:
+        print("⏰ Scheduler désactivé (ENABLE_SCHEDULER=false)")
 
     yield
 

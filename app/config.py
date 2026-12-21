@@ -66,6 +66,11 @@ class Settings(BaseSettings):
     contribution_reminder_end_day: int = 15
     contribution_reminder_hour: int = 9
 
+    # ── Scheduler ─────────────────────────────────────────────────────────────
+    # Active le démarrage d'APScheduler dans le lifespan. Mettre à false en
+    # test ou sur une instance secondaire pour couper les jobs automatiques.
+    enable_scheduler: bool = True
+
     # ── AWS S3 ────────────────────────────────────────────────────────────────────
     aws_access_key_id: str = Field(default="", env="AWS_ACCESS_KEY_ID")
     aws_secret_access_key: str = Field(default="", env="AWS_SECRET_ACCESS_KEY")

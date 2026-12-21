@@ -8,16 +8,55 @@ Changement par rapport à la version précédente :
 Le scheduler ne s'occupe plus de savoir qui a cotisé ou pas.
 Il envoie simplement un rappel commun à tout le monde
 entre le 1er et le 15 de chaque mois.
+
+Garde-fou d'idempotence : pendant un déploiement Render, l'ancienne et la
+nouvelle instance peuvent coexister brièvement et déclencher le job deux
+fois. Avant d'insérer la diffusion, on vérifie qu'aucune ligne du type
+``contribution_reminder`` n'existe déjà dans la journée Africa/Dakar.
 """
 
-from datetime import UTC
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.domains.notifications.service import NotificationService
+from app.infrastructure.database.models import AssociationSettings, BroadcastNotification
+from app.infrastructure.database.session import AsyncSessionLocal
+from app.shared.enums import NotificationType
 
 _scheduler: AsyncIOScheduler | None = None
+_DAKAR_TZ = ZoneInfo("Africa/Dakar")
+
+
+async def _already_sent_today(db: AsyncSession) -> bool:
+    """
+    Vrai si une diffusion CONTRIBUTION_REMINDER a déjà été créée aujourd'hui
+    (bornes du jour calculées en Africa/Dakar).
+
+    S'appuie uniquement sur les champs existants (type + created_at) — aucune
+    nouvelle table ni migration. Comme seul le scheduler produit ce type, la
+    requête est suffisante pour bloquer un second déclenchement du jour.
+    """
+    now_dakar = datetime.now(_DAKAR_TZ)
+    start = now_dakar.replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=1)
+
+    stmt = (
+        select(BroadcastNotification.id)
+        .where(
+            BroadcastNotification.type == NotificationType.CONTRIBUTION_REMINDER.value,
+            BroadcastNotification.created_at >= start,
+            BroadcastNotification.created_at < end,
+        )
+        .limit(1)
+    )
+    result = await db.execute(stmt)
+    return result.scalar_one_or_none() is not None
 
 
 async def send_contribution_reminder_broadcast() -> None:
@@ -25,7 +64,8 @@ async def send_contribution_reminder_broadcast() -> None:
     Envoie un rappel de cotisation broadcast (1 seule ligne en BDD).
 
     Exécuté chaque jour entre le 1er et le 15 du mois.
-    Ne fait rien hors de cette période.
+    Ne fait rien hors de cette période, ni si une diffusion existe déjà
+    pour la journée en cours (jour Africa/Dakar).
 
     Logique simplifiée par rapport à l'ancienne version :
       - Plus de boucle sur les membres
@@ -33,14 +73,6 @@ async def send_contribution_reminder_broadcast() -> None:
       - 1 seul INSERT dans broadcast_notifications
       - Tous les membres verront le rappel à leur prochaine connexion
     """
-    from datetime import datetime
-
-    from sqlalchemy import select
-
-    from app.domains.notifications.service import NotificationService
-    from app.infrastructure.database.models import AssociationSettings
-    from app.infrastructure.database.session import AsyncSessionLocal
-
     now = datetime.now(UTC)
 
     # Vérifie qu'on est dans la période de rappel (1er au 15)
@@ -61,6 +93,14 @@ async def send_contribution_reminder_broadcast() -> None:
 
     async with AsyncSessionLocal() as db:
         try:
+            # Garde-fou : une diffusion du jour existe-t-elle déjà ?
+            if await _already_sent_today(db):
+                print(
+                    "⏰ Rappel cotisation déjà envoyé aujourd'hui "
+                    "(Africa/Dakar) — déclenchement ignoré."
+                )
+                return
+
             # Charge le montant fixe si applicable
             settings_result = await db.execute(select(AssociationSettings))
             asso_settings = settings_result.scalar_one_or_none()
