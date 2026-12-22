@@ -118,8 +118,10 @@ def create_app() -> FastAPI:
             content=error_response("Une erreur interne est survenue. Veuillez réessayer."),
         )
 
+    from app.domains.archives.router import router as archives_router
     from app.domains.auth.router import router as auth_router
     from app.domains.contributions.router import router as contributions_router
+    from app.domains.families.router import router as families_router
     from app.domains.members.router import router as members_router
     from app.domains.notifications.router import router as notifications_router
     from app.domains.postes.router import router as postes_router
@@ -140,6 +142,16 @@ def create_app() -> FastAPI:
         postes_router,
         prefix=f"{prefix}/postes",
         tags=["Organigramme — Postes"],
+    )
+    app.include_router(
+        families_router,
+        prefix=f"{prefix}/families",
+        tags=["Familles"],
+    )
+    app.include_router(
+        archives_router,
+        prefix=f"{prefix}/archives",
+        tags=["Archives"],
     )
 
     @app.get("/health", tags=["Système"])

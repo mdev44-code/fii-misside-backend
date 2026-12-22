@@ -51,6 +51,17 @@ class NotificationService:
         """Annonce d'une dépense enregistrée par le comptable."""
         return f"Nouvelle dépense : {description} — {amount:,.0f} FCFA."
 
+    def _family_contribution_text(
+        self,
+        family_name: str,
+        total_amount: float,
+    ) -> str:
+        """Annonce qu'une famille a cotisé — déclenché par le comptable."""
+        return (
+            f"La famille {family_name} a cotisé {total_amount:,.0f} FCFA. "
+            f"Merci pour leur contribution !"
+        )
+
     # ─────────────────────────────────────────────────────────────────────────
     # MÉTHODES PUBLIQUES — appelées par les services métier
     # ─────────────────────────────────────────────────────────────────────────
@@ -114,6 +125,22 @@ class NotificationService:
         await self._create_broadcast(
             content=message,
             notification_type=NotificationType.EXPENSE_RECORDED,
+            triggered_by=triggered_by_id,
+        )
+
+    async def send_family_contribution_broadcast(
+        self,
+        family_name: str,
+        total_amount: float,
+        triggered_by_id: str | None = None,
+    ) -> None:
+        content = self._family_contribution_text(
+            family_name=family_name,
+            total_amount=total_amount,
+        )
+        await self._create_broadcast(
+            content=content,
+            notification_type=NotificationType.CONTRIBUTION_RECEIVED,
             triggered_by=triggered_by_id,
         )
 

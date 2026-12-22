@@ -56,8 +56,6 @@ async def require_treasurer(current_member=Depends(get_current_member)):
 # ─────────────────────────────────────────────────────────────────────────────
 # REQUIRE MANAGER — Manager ou Admin
 # ─────────────────────────────────────────────────────────────────────────────
-
-
 async def require_manager(current_member=Depends(get_current_member)):
     """
     Vérifie que le membre connecté est un manager ou un admin.
@@ -80,10 +78,26 @@ async def require_manager(current_member=Depends(get_current_member)):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# REQUIRE ADMIN OR MANAGER — Admin ou Manager
+# ─────────────────────────────────────────────────────────────────────────────
+async def require_admin_or_manager(current_member=Depends(get_current_member)):
+    allowed_roles = {Role.ADMIN, Role.MANAGER}
+    if current_member.role not in allowed_roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "Accès refusé",
+                "message": "Cette action est réservée aux gestionnaires et à l'administrateur",
+                "your_role": current_member.role,
+                "required_roles": [r.value for r in allowed_roles],
+            },
+        )
+    return current_member
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # REQUIRE ADMIN — Admin uniquement
 # ─────────────────────────────────────────────────────────────────────────────
-
-
 async def require_admin(current_member=Depends(get_current_member)):
     """
     Vérifie que le membre connecté est un administrateur.
