@@ -524,3 +524,25 @@ class FamilyMember(Base):
 
     def __repr__(self) -> str:
         return f"<FamilyMember family={self.family_id} member={self.member_id}>"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ARCHIVE — Fichiers multimédia de l'association
+# ─────────────────────────────────────────────────────────────────────────────
+class Archive(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "archives"
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    file_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    file_url: Mapped[str] = mapped_column(String(500), nullable=False)
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    uploaded_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("members.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    uploader: Mapped["Member | None"] = relationship("Member", foreign_keys=[uploaded_by])
+
+    def __repr__(self) -> str:
+        return f"<Archive {self.title} type={self.file_type}>"
