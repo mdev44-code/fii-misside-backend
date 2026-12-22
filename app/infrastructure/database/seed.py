@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 _hasher = PasswordHasher()
 
+
 async def seed() -> None:
     from app.config import settings
     from app.infrastructure.database.models import AssociationSettings, Member
