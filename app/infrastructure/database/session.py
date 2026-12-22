@@ -13,18 +13,45 @@ le pool = les tables disponibles.
 """
 
 from collections.abc import AsyncGenerator
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
 
+
+def _normalize_async_url(url: str) -> str:
+    """
+    Normalise une URL PostgreSQL pour le driver asyncpg :
+
+    - accepte le préfixe hérité ``postgres://`` et le réécrit en ``postgresql://`` ;
+    - force le driver ``postgresql+asyncpg://`` (SQLAlchemy async) ;
+    - convertit ``?sslmode=<x>`` (notation psycopg2) en ``?ssl=<x>`` car
+      asyncpg ne connaît pas le paramètre ``sslmode``.
+
+    L'URL interne Render n'a aucun paramètre SSL : la fonction ne touche alors
+    rien. Le cas ``sslmode=require`` ne se présente que pour les URL EXTERNES
+    (dump/restore depuis mon PC) ; cette conversion évite un crash au boot.
+    """
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+
+    parsed = urlparse(url)
+    if parsed.query:
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        new_pairs = [("ssl", v) if k.lower() == "sslmode" else (k, v) for k, v in pairs]
+        parsed = parsed._replace(query=urlencode(new_pairs))
+        url = urlunparse(parsed)
+    return url
+
+
 # ── Engine ────────────────────────────────────────────────────────────────────
 # create_async_engine crée le moteur de connexion async.
 # pool_pre_ping=True : avant d'utiliser une connexion du pool, vérifie
 # qu'elle est encore active (évite les erreurs si PostgreSQL a redémarré)
-_database_url = settings.database_url
-if _database_url.startswith("postgresql://"):
-    _database_url = _database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+_database_url = _normalize_async_url(settings.database_url)
 
 engine = create_async_engine(
     _database_url,

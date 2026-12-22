@@ -45,7 +45,12 @@ USER appuser
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD python -c "import httpx; httpx.get('http://localhost:8000/health')" || exit 1
+# Pas de HEALTHCHECK Docker : Render a son propre Health Check Path (/health)
+# configuré dans le dashboard, et un check Docker sur un port codé en dur
+# serait faux dès que PORT change.
 
-CMD uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 2
+# sh -c + exec : uvicorn devient PID 1 → reçoit SIGTERM → stop_scheduler()
+# + close_redis() tournent proprement dans le lifespan.
+# --workers 1 : APScheduler démarre dans le lifespan ; plusieurs workers
+# dupliqueraient les rappels de cotisation.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]

@@ -1,22 +1,27 @@
-.PHONY: help install dev test lint format migrate seed docker-up docker-down
+.PHONY: help install install-hooks dev test lint format migrate seed docker-up docker-down
 
 help:
 	@echo ""
 	@echo "  Commandes disponibles"
 	@echo "  ─────────────────────────────────────"
-	@echo "  make install      Installe les dépendances"
-	@echo "  make dev          Lance l'API en hot-reload"
-	@echo "  make docker-up    Lance PostgreSQL + Redis"
-	@echo "  make docker-down  Arrête les services"
-	@echo "  make migrate      Applique les migrations"
-	@echo "  make seed         Crée le premier admin"
-	@echo "  make test         Lance les tests"
-	@echo "  make lint         Vérifie le code"
-	@echo "  make format       Formate le code"
+	@echo "  make install        Installe les dépendances"
+	@echo "  make install-hooks  Active les hooks Git versionnés (.githooks/)"
+	@echo "  make dev            Lance l'API en hot-reload"
+	@echo "  make docker-up      Lance PostgreSQL + Redis"
+	@echo "  make docker-down    Arrête les services"
+	@echo "  make migrate        Applique les migrations"
+	@echo "  make seed           Crée le premier admin"
+	@echo "  make test           Lance les tests"
+	@echo "  make lint           Vérifie le code"
+	@echo "  make format         Formate le code"
 	@echo ""
 
 install:
 	poetry install
+
+install-hooks:
+	git config core.hooksPath .githooks
+	@echo "✅ Hooks Git actifs (.githooks/) — pre-push refuse les fichiers *.env."
 
 dev:
 	uvicorn app.main:app --reload --host 0.0.0.0 --port 8000

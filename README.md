@@ -14,7 +14,7 @@ API REST FastAPI pour la gestion digitale d'une association villageoise.
 | SMS | AfricasTalking |
 | Scheduler | APScheduler (cron jobs) |
 | Tests | pytest + httpx |
-| CI/CD | GitHub Actions → Railway |
+| CI/CD | GitHub Actions (lint + tests) · déploiement Render |
 
 ## Démarrage rapide
 
@@ -36,6 +36,9 @@ cp .env.example .env
 
 # Installe les dépendances
 make install
+
+# Active les hooks Git (refuse le push de tout fichier *.env)
+make install-hooks
 ```
 
 ### 3. Lancer l'environnement complet
@@ -155,9 +158,44 @@ Membre → "Déclarer cotisation" → App affiche numéro Wave + montant
 
 | Variable | Description |
 |---|---|
-| `DATABASE_URL` | URL PostgreSQL async |
-| `JWT_SECRET_KEY` | Clé secrète JWT (32+ chars) |
-| `AFRICASTALKING_API_KEY` | Clé API AfricasTalking |
-| `WAVE_TREASURER_NUMBER` | Numéro Wave du comptable affiché aux membres |
-| `CONTRIBUTION_AMOUNT` | Montant fixe de cotisation (FCFA) |
-| `FIRST_ADMIN_PHONE` | Téléphone du premier admin |
+| `DATABASE_URL` | URL PostgreSQL async (asyncpg) |
+| `DATABASE_URL_SYNC` | URL PostgreSQL sync (psycopg2 / Alembic) |
+| `REDIS_URL` | URL Redis (`redis://` ou `rediss://`) |
+| `JWT_SECRET_KEY` | Clé secrète JWT (≥ 16 chars) |
+| `ENVIRONMENT` | `development` \| `staging` \| `production` \| `test` |
+| `ALLOWED_ORIGINS` | Origines CORS séparées par des virgules |
+| `FRONTEND_URL` | URL publique du frontend (liens emails) |
+| `AWS_S3_ENDPOINT_URL` | Endpoint R2 (`https://<account>.r2.cloudflarestorage.com`) |
+| `SMTP_HOST` / `SMTP_USER` / `SMTP_PASSWORD` | Relais SMTP Brevo |
+| `FIRST_ADMIN_PHONE` / `FIRST_ADMIN_EMAIL` / `FIRST_ADMIN_PASSWORD` | Seed du premier admin |
+
+> Liste exhaustive : voir `.env.example`.
+
+## Déploiement
+
+### Hébergement
+
+Déploiement sur **Render** (workspace Hobby, tous les services dans la même région).
+
+| Service Render | Plan | Rôle |
+|---|---|---|
+| Web Service (runtime Docker) | Starter | API FastAPI, construite depuis le `Dockerfile` à la racine (stage `production`, dernier stage, sélectionné par défaut). |
+| Render Postgres | Basic-256mb | Base principale ; branchée via l'URL **interne** (pas de paramètre SSL). |
+| Render Key Value | Free | Redis volatil (refresh tokens, codes OTP, invitations). URL interne. |
+
+### Branche déployée
+
+`development` (auto-deploy sur push). Les PR passent d'abord par `.github/workflows/ci.yml` (ruff + pytest).
+
+### Configuration du Web Service
+
+- **Dockerfile** : racine du repo, aucun `--target` à préciser (le stage `production` est le dernier).
+- **Health Check Path** : `/health` (racine, pas sous `/api/v1`).
+- **Pre-Deploy Command** : `alembic upgrade head` (défini dans le dashboard, pas dans le Dockerfile).
+- **Variables d'environnement** : à renseigner dans Environment ; se référer au tableau ci-dessus et à `.env.example`. Les trois URL de services (`DATABASE_URL`, `DATABASE_URL_SYNC`, `REDIS_URL`) viennent des services Render liés (onglet « Connect », URL interne).
+- **Scaling** : une seule instance, un seul worker uvicorn (`CMD … --workers 1`) : APScheduler démarre dans le lifespan, un second worker dupliquerait les rappels.
+- **PORT** : fournie automatiquement par Render (10000), lue par le `CMD` via `${PORT:-8000}`. Ne pas la définir manuellement.
+
+### Domaines
+
+L'API est servie sur `api.fii-misside.org` (CNAME Cloudflare, en « DNS only » le temps de la vérification du certificat Render).
