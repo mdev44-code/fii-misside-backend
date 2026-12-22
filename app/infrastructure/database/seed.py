@@ -6,9 +6,6 @@ from sqlalchemy import select
 
 _hasher = PasswordHasher()
 
-
-
-
 async def seed() -> None:
     from app.config import settings
     from app.infrastructure.database.models import AssociationSettings, Member
@@ -18,6 +15,10 @@ async def seed() -> None:
     if not settings.first_admin_phone:
         print("❌ FIRST_ADMIN_PHONE non configuré dans .env")
         print("   Ajoutez : FIRST_ADMIN_PHONE=+221XXXXXXXXX")
+        sys.exit(1)
+
+    if not settings.first_admin_password:
+        print("❌ FIRST_ADMIN_PASSWORD est vide. Définis-le dans l'environnement avant de lancer le seed.")
         sys.exit(1)
 
     async with AsyncSessionLocal() as db:
@@ -34,7 +35,7 @@ async def seed() -> None:
                 full_name="Madina Diallo",
                 phone_number=settings.first_admin_phone,
                 email=settings.first_admin_email or None,
-                password_hash=_hasher.hash(settings.first_admin_password or DEFAULT_PASSWORD),
+                password_hash=_hasher.hash(settings.first_admin_password),
                 role=Role.ADMIN,
                 status=MemberStatus.ACTIVE,
             )
@@ -43,7 +44,7 @@ async def seed() -> None:
             print(f"   Téléphone : {settings.first_admin_phone}")
             if settings.first_admin_email:
                 print(f"   Email     : {settings.first_admin_email}")
-            print(f"   Mot de passe : {settings.first_admin_password or DEFAULT_PASSWORD}")
+            print(f"   Mot de passe : {settings.first_admin_password}")
             print("   ⚠️  Changez ce mot de passe immédiatement !")
 
         # ── Crée les settings par défaut si absents ───────────────────────────
