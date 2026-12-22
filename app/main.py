@@ -120,6 +120,7 @@ def create_app() -> FastAPI:
 
     from app.domains.auth.router import router as auth_router
     from app.domains.contributions.router import router as contributions_router
+    from app.domains.families.router import router as families_router
     from app.domains.members.router import router as members_router
     from app.domains.notifications.router import router as notifications_router
     from app.domains.postes.router import router as postes_router
@@ -140,6 +141,11 @@ def create_app() -> FastAPI:
         postes_router,
         prefix=f"{prefix}/postes",
         tags=["Organigramme — Postes"],
+    )
+    app.include_router(
+        families_router,
+        prefix=f"{prefix}/families",
+        tags=["Familles"],
     )
 
     @app.get("/health", tags=["Système"])

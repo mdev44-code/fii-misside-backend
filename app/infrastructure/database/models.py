@@ -476,3 +476,51 @@ class BroadcastRead(Base):
             f"<BroadcastRead notif={self.notification_id} "
             f"member={self.member_id} at={self.read_at}>"
         )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FAMILY — Regroupement de membres d'une même famille
+# ─────────────────────────────────────────────────────────────────────────────
+class Family(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "families"
+    name: Mapped[str] = mapped_column(String(150), unique=True, nullable=False, index=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("members.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    creator: Mapped["Member | None"] = relationship("Member", foreign_keys=[created_by])
+    family_members: Mapped[list["FamilyMember"]] = relationship(
+        back_populates="family",
+        cascade="all, delete-orphan",
+    )
+
+    def __repr__(self) -> str:
+        return f"<Family {self.name}>"
+
+
+class FamilyMember(Base):
+    __tablename__ = "family_members"
+    family_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("families.id", ondelete="CASCADE"),
+        primary_key=True,
+        nullable=False,
+    )
+    member_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("members.id", ondelete="CASCADE"),
+        primary_key=True,
+        nullable=False,
+    )
+    added_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    family: Mapped["Family"] = relationship(back_populates="family_members")
+    member: Mapped["Member"] = relationship("Member")
+    __table_args__ = (UniqueConstraint("family_id", "member_id", name="uq_family_member"),)
+
+    def __repr__(self) -> str:
+        return f"<FamilyMember family={self.family_id} member={self.member_id}>"
