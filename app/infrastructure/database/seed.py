@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 _hasher = PasswordHasher()
 
-DEFAULT_PASSWORD = "AdminPwd!"
+
 
 
 async def seed() -> None:
