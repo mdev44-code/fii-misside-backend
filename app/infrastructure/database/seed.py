@@ -18,7 +18,10 @@ async def seed() -> None:
         sys.exit(1)
 
     if not settings.first_admin_password:
-        print("❌ FIRST_ADMIN_PASSWORD est vide. Définis-le dans l'environnement avant de lancer le seed.")
+        print(
+            "❌ FIRST_ADMIN_PASSWORD est vide. "
+            "Définis-le dans l'environnement avant de lancer le seed."
+        )
         sys.exit(1)
 
     async with AsyncSessionLocal() as db:
@@ -44,7 +47,7 @@ async def seed() -> None:
             print(f"   Téléphone : {settings.first_admin_phone}")
             if settings.first_admin_email:
                 print(f"   Email     : {settings.first_admin_email}")
-            print(f"   Mot de passe : {settings.first_admin_password}")
+            print("   Mot de passe : celui défini dans FIRST_ADMIN_PASSWORD")
             print("   ⚠️  Changez ce mot de passe immédiatement !")
 
         # ── Crée les settings par défaut si absents ───────────────────────────
