@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import uuid as _uuid
 from datetime import UTC, datetime
 
 from argon2 import PasswordHasher
@@ -9,7 +10,6 @@ from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatc
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.domains.auth.schemas import (
     ChangePasswordRequest,
     ForgotPasswordRequest,
@@ -17,9 +17,11 @@ from app.domains.auth.schemas import (
     RegisterFromGroupRequest,
     RegisterFromInviteRequest,
     ResetPasswordRequest,
+    SessionItemResponse,
     TokenResponse,
     VerifyResetCodeRequest,
 )
+from app.domains.auth.sessions import absolute_ttl_seconds, session_store
 from app.infrastructure.cache.redis import (
     CacheKeys,
     cache_delete,
@@ -35,11 +37,13 @@ from app.infrastructure.security.jwt import (
     create_access_token,
     create_refresh_token,
     decode_token,
+    decode_token_unsafe,
 )
 from app.shared.enums import AuditAction, MemberStatus, Role
 from app.shared.exceptions import (
     BusinessRuleError,
     ConflictError,
+    ForbiddenError,
     InvalidTokenError,
     NotFoundError,
     RateLimitError,
@@ -62,6 +66,12 @@ _LOGIN_BLOCK_TTL = 15 * 60
 _LOGIN_GENERIC_ERROR = "Identifiant ou mot de passe incorrect"
 _LOGIN_INACTIVE_MSG = "Votre compte est inactif ou suspendu. Contactez l'administrateur."
 _LOGIN_RATE_LIMIT_MSG = "Trop de tentatives de connexion. Réessayez dans quelques minutes."
+
+# ── Rotation du refresh token ────────────────────────────────────────────────
+# Tolérance pour laisser deux onglets converger : si le jti PRÉCÉDENT est
+# présenté pendant cette fenêtre après la rotation, on ne refait pas de
+# rotation et on renvoie le jeton de rafraîchissement courant.
+_REFRESH_ROTATION_GRACE_SECONDS = 10
 
 
 def _hash_identifier(identifier: str) -> str:
@@ -98,6 +108,7 @@ class AuthService:
         self,
         data: LoginRequest,
         ip_address: str | None = None,
+        user_agent: str | None = None,
     ) -> TokenResponse:
         # L'identifiant est déjà normalisé par LoginRequest (.strip().lower()).
         id_hash = _hash_identifier(data.identifier)
@@ -139,7 +150,7 @@ class AuthService:
         # Succès complet : on peut nettoyer le compteur pour cet identifiant.
         await cache_delete(attempts_key)
 
-        tokens = await self._create_tokens_for(member)
+        tokens = await self._create_tokens_for(member, user_agent=user_agent)
         await self._log(member.id, AuditAction.LOGIN, "member", member.id, ip_address)
         return tokens
 
@@ -150,38 +161,165 @@ class AuthService:
     async def refresh(self, refresh_token: str) -> TokenResponse:
         payload = decode_token(refresh_token, expected_type="refresh")
         member_id = payload.get("sub")
-        if not member_id:
-            raise InvalidTokenError()
+        sid = payload.get("sid")
+        jti = payload.get("jti")
+        if not member_id or not sid or not jti:
+            # Un refresh token sans sid vient d'un client d'avant la migration
+            # vers les sessions par appareil — on force la reconnexion.
+            raise InvalidTokenError("Refresh token obsolète. Veuillez vous reconnecter.")
 
-        stored_token = await cache_get(CacheKeys.refresh_token(member_id))
-        if stored_token != refresh_token:
-            raise InvalidTokenError("Refresh token révoqué. Veuillez vous reconnecter.")
+        session = await session_store.get(sid)
+        if session is None:
+            # Session expirée par inactivité ou révoquée explicitement.
+            raise InvalidTokenError("Session expirée ou révoquée. Veuillez vous reconnecter.")
 
-        result = await self._db.execute(select(Member).where(Member.id == member_id))
-        member = result.scalar_one_or_none()
-        if not member:
-            raise NotFoundError("Membre")
+        # Durée de vie absolue depuis created_at : au-delà, refresh refusé.
+        age_seconds = (datetime.now(UTC) - session.created_at).total_seconds()
+        if age_seconds >= absolute_ttl_seconds():
+            await session_store.revoke(sid, member_id=session.member_id)
+            raise InvalidTokenError(
+                "Durée maximale de session atteinte. Veuillez vous reconnecter."
+            )
 
-        return await self._create_tokens_for(member)
+        # Détection de réutilisation : tout jti autre que le courant,
+        # ou que le précédent dans la fenêtre de tolérance, compte comme
+        # compromission. On révoque la session entière (fail-closed).
+        within_grace = (
+            jti == session.refresh_jti_previous
+            and session.last_rotation_at is not None
+            and (datetime.now(UTC) - session.last_rotation_at).total_seconds()
+            <= _REFRESH_ROTATION_GRACE_SECONDS
+        )
+        if jti != session.refresh_jti and not within_grace:
+            await session_store.revoke(sid, member_id=session.member_id)
+            raise InvalidTokenError("Réutilisation de refresh token détectée. Session révoquée.")
+
+        # Tolérance : si le jti PRÉCÉDENT est présenté très vite après la
+        # rotation, on ne refait pas de rotation et on renvoie le jeton
+        # courant pour que deux onglets convergent.
+        if within_grace:
+            member = await self._load_member(session.member_id)
+            self._ensure_active(member)
+            if str(member.role) != session.role:
+                # Rôle changé en base : on considère la session obsolète.
+                await session_store.revoke(sid, member_id=session.member_id)
+                raise InvalidTokenError("Rôle modifié. Veuillez vous reconnecter.")
+            access_token = create_access_token(
+                subject=str(member.id),
+                sid=sid,
+                extra_claims={"role": member.role, "name": member.full_name},
+            )
+            return TokenResponse(
+                access_token=access_token,
+                refresh_token=self._rebuild_refresh(member_id, sid, session.refresh_jti),
+                member_id=str(member.id),
+                full_name=member.full_name,
+                role=member.role,
+            )
+
+        # Cas normal : jti courant → rotation.
+        member = await self._load_member(session.member_id)
+        self._ensure_active(member)
+        if str(member.role) != session.role:
+            await session_store.revoke(sid, member_id=session.member_id)
+            raise InvalidTokenError("Rôle modifié. Veuillez vous reconnecter.")
+
+        new_jti = str(_uuid.uuid4())
+        new_refresh = create_refresh_token(subject=str(member.id), sid=sid, jti=new_jti)
+        await session_store.rotate_refresh(session, new_jti=new_jti)
+        access_token = create_access_token(
+            subject=str(member.id),
+            sid=sid,
+            extra_claims={"role": member.role, "name": member.full_name},
+        )
+        return TokenResponse(
+            access_token=access_token,
+            refresh_token=new_refresh,
+            member_id=str(member.id),
+            full_name=member.full_name,
+            role=member.role,
+        )
 
     # ─────────────────────────────────────────────────────────────────────────
-    # LOGOUT
+    # LOGOUT (session courante — tolérant à un access token expiré)
     # ─────────────────────────────────────────────────────────────────────────
 
-    async def logout(self, member_id: str, ip_address: str | None = None) -> None:
-        await cache_delete(CacheKeys.refresh_token(member_id))
-        result = await self._db.execute(select(Member).where(Member.id == member_id))
-        member = result.scalar_one_or_none()
-        if member:
-            await self._log(member.id, AuditAction.LOGOUT, "member", member.id, ip_address)
+    async def logout(self, refresh_token: str, ip_address: str | None = None) -> None:
+        """Révoque la session identifiée par le refresh token du corps.
+
+        On accepte un token dont ``exp`` est dépassé : il reste exploitable
+        pour retrouver le ``sid`` à révoquer. Si le token est tout à fait
+        invalide (signature cassée, pas un JWT), on ignore silencieusement
+        — le client peut supposer la déconnexion effective.
+        """
+        try:
+            payload = decode_token_unsafe(refresh_token)
+        except InvalidTokenError:
+            return
+        if payload.get("type") != "refresh":
+            return
+        sid = payload.get("sid")
+        member_id = payload.get("sub")
+        if not sid:
+            return
+
+        session = await session_store.get(sid)
+        await session_store.revoke(sid, member_id=member_id)
+        if not member_id and session is not None:
+            member_id = session.member_id
+        if member_id:
+            try:
+                member_uuid = _uuid.UUID(member_id)
+            except (TypeError, ValueError):
+                return
+            await self._log(member_uuid, AuditAction.LOGOUT, "member", member_uuid, ip_address)
+
+    async def logout_all(self, member: Member, ip_address: str | None = None) -> int:
+        """Révoque toutes les sessions du membre connecté."""
+        count = await session_store.revoke_all_for_member(str(member.id))
+        await self._log(member.id, AuditAction.LOGOUT, "member", member.id, ip_address)
+        return count
 
     # ─────────────────────────────────────────────────────────────────────────
-    # INSCRIPTION DEPUIS INVITATION PERSONNELLE (v3 — sans appel à login())
+    # SESSIONS — liste et révocation unitaire
+    # ─────────────────────────────────────────────────────────────────────────
+
+    async def list_sessions(
+        self,
+        member: Member,
+        current_sid: str,
+    ) -> list[SessionItemResponse]:
+        sessions = await session_store.list_for_member(str(member.id))
+        return [
+            SessionItemResponse(
+                id=s.public_id,
+                user_agent=s.user_agent,
+                created_at=s.created_at.isoformat(),
+                last_seen=s.last_seen.isoformat(),
+                is_current=(s.sid == current_sid),
+            )
+            for s in sessions
+        ]
+
+    async def revoke_session(self, member: Member, public_id: str) -> None:
+        sessions = await session_store.list_for_member(str(member.id))
+        target = next((s for s in sessions if s.public_id == public_id), None)
+        if target is None:
+            raise NotFoundError("Session")
+        if target.member_id != str(member.id):
+            # Garde-fou : jamais atteint car list_for_member filtre déjà, mais
+            # on refuse explicitement toute tentative de révocation croisée.
+            raise ForbiddenError("Vous ne pouvez révoquer que vos propres sessions.")
+        await session_store.revoke(target.sid, member_id=str(member.id))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # INSCRIPTION DEPUIS INVITATION PERSONNELLE
     # ─────────────────────────────────────────────────────────────────────────
 
     async def register_from_invite(
         self,
         data: RegisterFromInviteRequest,
+        user_agent: str | None = None,
     ) -> TokenResponse:
         """
         Crée le compte depuis une invitation personnelle (one-time token).
@@ -248,7 +386,7 @@ class AuthService:
 
         # 6. Génère les tokens DIRECTEMENT depuis l'objet en mémoire
         # (pas de requête BDD → pas de problème de visibilité pré-commit)
-        tokens = await self._create_tokens_for(member)
+        tokens = await self._create_tokens_for(member, user_agent=user_agent)
         await self._log(member.id, AuditAction.CREATE, "member", member.id)
 
         return tokens
@@ -260,6 +398,7 @@ class AuthService:
     async def register_from_group(
         self,
         data: RegisterFromGroupRequest,
+        user_agent: str | None = None,
     ) -> TokenResponse:
         """
         Crée un compte depuis un lien groupé (réutilisable).
@@ -307,7 +446,7 @@ class AuthService:
         await self._db.flush()
 
         # Token de groupe NON supprimé → réutilisable
-        tokens = await self._create_tokens_for(member)
+        tokens = await self._create_tokens_for(member, user_agent=user_agent)
         await self._log(member.id, AuditAction.CREATE, "member", member.id)
 
         return tokens
@@ -358,13 +497,19 @@ class AuthService:
         self,
         member: Member,
         data: ChangePasswordRequest,
+        current_sid: str | None,
     ) -> None:
+        """Change le mot de passe et révoque toutes les sessions sauf celle
+        actuellement utilisée (le membre vient de prouver qu'il la contrôle)."""
         if not verify_password(member.password_hash, data.current_password):
             raise UnauthorizedError("Mot de passe actuel incorrect")
         if verify_password(member.password_hash, data.new_password):
             raise BusinessRuleError("Le nouveau mot de passe doit être différent de l'ancien")
         member.password_hash = hash_password(data.new_password)
-        await cache_delete(CacheKeys.refresh_token(str(member.id)))
+        await session_store.revoke_all_for_member(
+            str(member.id),
+            except_sid=current_sid,
+        )
         await self._log(member.id, AuditAction.UPDATE, "member", member.id)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -453,8 +598,8 @@ class AuthService:
 
     async def reset_password(self, data: ResetPasswordRequest) -> None:
         """
-        Réinitialise le mot de passe via le reset_token.
-        Révoque aussi toutes les sessions actives.
+        Réinitialise le mot de passe via le reset_token et révoque TOUTES
+        les sessions du membre (déconnexion globale).
         """
         member_id = await cache_get(CacheKeys.password_reset_token(data.reset_token))
         if not member_id:
@@ -472,7 +617,7 @@ class AuthService:
 
         # Token consommé + déconnexion globale
         await cache_delete(CacheKeys.password_reset_token(data.reset_token))
-        await cache_delete(CacheKeys.refresh_token(str(member.id)))
+        await session_store.revoke_all_for_member(str(member.id))
         await self._log(member.id, AuditAction.UPDATE, "member", member.id)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -496,26 +641,46 @@ class AuthService:
         result = await self._db.execute(select(Member).where(Member.email == email))
         return result.scalar_one_or_none()
 
-    async def _create_tokens_for(self, member: Member) -> TokenResponse:
+    async def _load_member(self, member_id: str) -> Member:
+        result = await self._db.execute(select(Member).where(Member.id == member_id))
+        member = result.scalar_one_or_none()
+        if not member:
+            raise NotFoundError("Membre")
+        return member
+
+    @staticmethod
+    def _ensure_active(member: Member) -> None:
+        if member.status != MemberStatus.ACTIVE:
+            raise UnauthorizedError(_LOGIN_INACTIVE_MSG)
+
+    @staticmethod
+    def _rebuild_refresh(member_id: str, sid: str, jti: str) -> str:
+        return create_refresh_token(subject=member_id, sid=sid, jti=jti)
+
+    async def _create_tokens_for(
+        self,
+        member: Member,
+        *,
+        user_agent: str | None = None,
+    ) -> TokenResponse:
         """
-        Génère access_token + refresh_token pour un membre
-        et stocke le refresh_token dans Redis.
-        Utilisé par login() ET par les méthodes d'inscription
-        (pour éviter d'appeler login() avant commit).
+        Ouvre une nouvelle session Redis pour ``member`` et génère la paire
+        access/refresh associée. Appelée par login() et par les flux
+        d'inscription (avant commit BDD : on travaille sur l'objet en mémoire).
         """
+        jti = str(_uuid.uuid4())
+        session = await session_store.create(
+            member_id=str(member.id),
+            role=str(member.role),
+            user_agent=user_agent,
+            refresh_jti=jti,
+        )
         access_token = create_access_token(
             subject=str(member.id),
+            sid=session.sid,
             extra_claims={"role": member.role, "name": member.full_name},
         )
-        refresh_token = create_refresh_token(subject=str(member.id))
-
-        ttl = settings.jwt_refresh_token_expire_days * 86_400
-        await cache_set(
-            key=CacheKeys.refresh_token(str(member.id)),
-            value=refresh_token,
-            ttl_seconds=ttl,
-        )
-
+        refresh_token = create_refresh_token(subject=str(member.id), sid=session.sid, jti=jti)
         return TokenResponse(
             access_token=access_token,
             refresh_token=refresh_token,
