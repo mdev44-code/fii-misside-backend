@@ -73,6 +73,17 @@ class Settings(BaseSettings):
     jwt_access_token_expire_minutes: int = 60
     jwt_refresh_token_expire_days: int = 30
 
+    # ── Sessions (par appareil) ───────────────────────────────────────────────
+    # Inactivité serveur : chaque requête authentifiée prolonge le TTL de la
+    # session Redis sauf pour les endpoints « passifs » listés ci-dessous.
+    # Durée absolue : barrière supplémentaire depuis la création de la session.
+    session_idle_minutes_staff: int = 30
+    session_idle_days_member: int = 7
+    session_absolute_days: int = 30
+    # Chemins d'endpoints (full path, préfixe API inclus) qui NE prolongent pas
+    # le TTL de la session. CSV sans espace.
+    session_passive_paths: str = "/api/v1/notifications/count"
+
     # ── Invitations ───────────────────────────────────────────────────────────
     invitation_token_expire_hours: int = 72
 
@@ -174,6 +185,11 @@ class Settings(BaseSettings):
     @property
     def is_test(self) -> bool:
         return self.environment == "test"
+
+    @property
+    def passive_paths_set(self) -> frozenset[str]:
+        """Retourne les chemins passifs sous forme d'ensemble, vides ignorés."""
+        return frozenset(p.strip() for p in self.session_passive_paths.split(",") if p.strip())
 
 
 # ── Instance unique ───────────────────────────────────────────────────────────
