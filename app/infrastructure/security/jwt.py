@@ -34,33 +34,37 @@ def _utc_now() -> datetime:
 
 def create_access_token(
     subject: str,
+    *,
+    sid: str,
     extra_claims: dict[str, Any] | None = None,
 ) -> str:
     """
     Génère un token d'accès JWT (courte durée).
 
     Args:
-        subject      : l'identifiant unique du membre (UUID en string)
-        extra_claims : données supplémentaires dans le token
-                       (rôle, nom → évite une requête BDD à chaque requête)
+        subject      : identifiant unique du membre (UUID en string).
+        sid          : identifiant de session (rend le token inutilisable
+                       dès que la session est révoquée dans Redis).
+        extra_claims : données supplémentaires (rôle, nom — évite une
+                       requête BDD à chaque requête).
 
     Payload généré :
         {
             "sub"  : "550e8400-...",   ← member_id
+            "sid"  : "abc…",            ← identifiant de session
             "role" : "treasurer",
             "name" : "Mamadou Diallo",
-            "exp"  : 1735000000,       ← timestamp d'expiration (géré par PyJWT)
-            "iat"  : 1734996400,       ← timestamp de création
-            "jti"  : "uuid-unique",    ← identifiant unique du token (anti-rejeu)
+            "exp"  : 1735000000,
+            "iat"  : 1734996400,
+            "jti"  : "uuid-unique",
             "type" : "access"
         }
-
-    jwt.encode(payload, key, algorithm) retourne directement un str.
     """
     expire = _utc_now() + timedelta(minutes=settings.jwt_access_token_expire_minutes)
 
     payload: dict[str, Any] = {
         "sub": subject,
+        "sid": sid,
         "exp": expire,
         "iat": _utc_now(),
         "jti": str(uuid.uuid4()),
@@ -77,18 +81,25 @@ def create_access_token(
     )
 
 
-def create_refresh_token(subject: str) -> str:
+def create_refresh_token(subject: str, *, sid: str, jti: str | None = None) -> str:
     """
     Génère un token de rafraîchissement (longue durée).
-    Contient moins d'infos que l'access token.
+
+    Args:
+        subject : member_id.
+        sid     : identifiant de session (partagé avec l'access token).
+        jti     : identifiant du token (fourni pour pouvoir le tracer
+                  côté session Redis ; aléatoire si non précisé).
     """
     expire = _utc_now() + timedelta(days=settings.jwt_refresh_token_expire_days)
+    token_jti = jti or str(uuid.uuid4())
 
     payload: dict[str, Any] = {
         "sub": subject,
+        "sid": sid,
         "exp": expire,
         "iat": _utc_now(),
-        "jti": str(uuid.uuid4()),
+        "jti": token_jti,
         "type": "refresh",
     }
 
@@ -147,3 +158,21 @@ def extract_subject(token: str, expected_type: str = "access") -> str:
     if not sub:
         raise InvalidTokenError("Token sans identifiant (sub manquant)")
     return str(sub)
+
+
+def decode_token_unsafe(token: str) -> dict[str, Any]:
+    """Décode un JWT SANS vérifier ``exp`` (utile pour /auth/logout).
+
+    Le logout doit fonctionner même si le jeton envoyé est expiré :
+    on se contente d'en extraire ``sid`` pour révoquer la session
+    correspondante. La signature reste vérifiée.
+    """
+    try:
+        return jwt.decode(
+            token,
+            settings.jwt_secret_key,
+            algorithms=[settings.jwt_algorithm],
+            options={"verify_exp": False},
+        )
+    except jwt.PyJWTError as exc:
+        raise InvalidTokenError("Token invalide") from exc
