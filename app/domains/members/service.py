@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.domains.auth.schemas import TokenResponse
+from app.domains.auth.sessions import session_store
 from app.domains.members.schemas import (
     CreateGroupInviteRequest,
     GroupInviteResponse,
@@ -21,7 +22,7 @@ from app.domains.members.schemas import (
     RegisterFromGroupInviteRequest,
     UpdateProfileRequest,
 )
-from app.infrastructure.cache.redis import CacheKeys, cache_delete, cache_set
+from app.infrastructure.cache.redis import CacheKeys, cache_set
 from app.infrastructure.database.models import AuditLog, GroupInvitation, Member
 from app.infrastructure.security.jwt import create_access_token, create_refresh_token
 from app.infrastructure.storage.s3 import delete_profile_picture, upload_profile_picture
@@ -149,6 +150,11 @@ class MemberService:
         member.role = new_role
         await self._db.flush()
 
+        # Un changement de rôle reclasse la session (durée d'inactivité
+        # différente selon staff/membre) et change les droits d'accès : on
+        # révoque toutes les sessions pour forcer une nouvelle authentification.
+        await session_store.revoke_all_for_member(str(member.id))
+
         await self._log_with_diff(
             updated_by.id,
             AuditAction.UPDATE,
@@ -171,10 +177,10 @@ class MemberService:
         member.status = new_status
         await self._db.flush()
 
-        # Quand un membre n'est plus actif, on révoque son refresh token :
-        # la session existante ne pourra pas se prolonger au prochain /refresh.
+        # Quand un membre n'est plus actif, on révoque TOUTES ses sessions :
+        # le jeton d'accès devient immédiatement invalide sur chaque appareil.
         if new_status != MemberStatus.ACTIVE:
-            await cache_delete(CacheKeys.refresh_token(str(member.id)))
+            await session_store.revoke_all_for_member(str(member.id))
 
         await self._log_with_diff(
             updated_by.id,
@@ -636,20 +642,22 @@ class MemberService:
         invite.use_count += 1
         await self._db.flush()
 
-        # 5. Générer les tokens JWT
+        # 5. Ouvrir une session par appareil et émettre la paire de jetons.
+        import uuid as _uuid
+
+        jti = str(_uuid.uuid4())
+        session = await session_store.create(
+            member_id=str(member.id),
+            role=str(member.role),
+            user_agent=None,
+            refresh_jti=jti,
+        )
         access_token = create_access_token(
             subject=str(member.id),
+            sid=session.sid,
             extra_claims={"role": member.role, "name": member.full_name},
         )
-        refresh_token = create_refresh_token(subject=str(member.id))
-
-        # Stocker le refresh token dans Redis
-        ttl = settings.jwt_refresh_token_expire_days * 86_400
-        await cache_set(
-            key=CacheKeys.refresh_token(str(member.id)),
-            value=refresh_token,
-            ttl_seconds=ttl,
-        )
+        refresh_token = create_refresh_token(subject=str(member.id), sid=session.sid, jti=jti)
 
         return TokenResponse(
             access_token=access_token,
