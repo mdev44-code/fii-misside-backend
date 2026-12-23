@@ -6,6 +6,7 @@ from app.domains.auth.schemas import (
     ChangePasswordRequest,
     ForgotPasswordRequest,
     LoginRequest,
+    LogoutRequest,
     MeResponse,
     RefreshRequest,
     RegisterFromGroupRequest,
@@ -22,6 +23,11 @@ from app.shared.response import success_response
 router = APIRouter()
 
 
+def _ua(request: Request) -> str | None:
+    """Raccourci : user-agent du client, None si absent."""
+    return request.headers.get("user-agent")
+
+
 @router.post("/login")
 async def login(
     data: LoginRequest,
@@ -30,7 +36,7 @@ async def login(
 ):
     service = AuthService(db)
     ip = request.client.host if request.client else None
-    tokens = await service.login(data, ip_address=ip)
+    tokens = await service.login(data, ip_address=ip, user_agent=_ua(request))
     return success_response(data=tokens.model_dump(), message="Connexion réussie")
 
 
@@ -57,6 +63,7 @@ async def validate_group_invite(
 @router.post("/register-group")
 async def register_from_group(
     data: RegisterFromGroupRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -64,7 +71,7 @@ async def register_from_group(
     Route publique. Le token reste valide après l'inscription.
     """
     service = AuthService(db)
-    tokens = await service.register_from_group(data)
+    tokens = await service.register_from_group(data, user_agent=_ua(request))
     return success_response(
         data=tokens.model_dump(),
         message="Compte créé avec succès. Bienvenue dans l'association !",
@@ -83,19 +90,69 @@ async def refresh_token(
 
 @router.post("/logout")
 async def logout(
+    data: LogoutRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Déconnexion de l'appareil courant.
+
+    Volontairement sans ``Depends(get_current_member)`` : doit fonctionner
+    même si le jeton d'accès est expiré. Le ``refresh_token`` envoyé dans
+    le corps sert à retrouver la session à révoquer.
+    """
+    service = AuthService(db)
+    ip = request.client.host if request.client else None
+    await service.logout(data.refresh_token, ip_address=ip)
+    await db.commit()
+    return success_response(message="Déconnexion réussie")
+
+
+@router.post("/logout-all")
+async def logout_all(
     request: Request,
     current_member=Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
 ):
+    """Révoque toutes les sessions du membre connecté (tous appareils)."""
     service = AuthService(db)
     ip = request.client.host if request.client else None
-    await service.logout(str(current_member.id), ip_address=ip)
-    return success_response(message="Déconnexion réussie")
+    count = await service.logout_all(current_member, ip_address=ip)
+    await db.commit()
+    return success_response(
+        data={"revoked": count},
+        message="Toutes vos sessions ont été révoquées.",
+    )
+
+
+@router.get("/sessions")
+async def list_sessions(
+    request: Request,
+    current_member=Depends(get_current_member),
+    db: AsyncSession = Depends(get_db),
+):
+    """Liste les sessions actives du membre connecté."""
+    service = AuthService(db)
+    current_sid = getattr(request.state, "sid", "")
+    sessions = await service.list_sessions(current_member, current_sid)
+    return success_response(data=[s.model_dump() for s in sessions])
+
+
+@router.delete("/sessions/{public_id}")
+async def revoke_session(
+    public_id: str,
+    current_member=Depends(get_current_member),
+    db: AsyncSession = Depends(get_db),
+):
+    """Révoque une session précise du membre connecté (par id public court)."""
+    service = AuthService(db)
+    await service.revoke_session(current_member, public_id)
+    return success_response(message="Session révoquée")
 
 
 @router.post("/register")
 async def register_from_invite(
     data: RegisterFromInviteRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -103,7 +160,7 @@ async def register_from_invite(
     Route publique. Le token est à usage unique.
     """
     service = AuthService(db)
-    tokens = await service.register_from_invite(data)
+    tokens = await service.register_from_invite(data, user_agent=_ua(request))
     return success_response(
         data=tokens.model_dump(),
         message="Compte créé avec succès. Bienvenue !",
@@ -113,12 +170,14 @@ async def register_from_invite(
 @router.put("/password")
 async def change_password(
     data: ChangePasswordRequest,
+    request: Request,
     current_member=Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
 ):
     service = AuthService(db)
-    await service.change_password(current_member, data)
-    return success_response(message="Mot de passe modifié. Veuillez vous reconnecter.")
+    current_sid = getattr(request.state, "sid", None)
+    await service.change_password(current_member, data, current_sid=current_sid)
+    return success_response(message="Mot de passe modifié. Les autres sessions ont été fermées.")
 
 
 @router.get("/me")

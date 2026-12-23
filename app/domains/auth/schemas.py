@@ -66,6 +66,16 @@ class RefreshRequest(BaseModel):
     refresh_token: str
 
 
+class LogoutRequest(BaseModel):
+    """Déconnexion par appareil : identifie la session via le refresh token.
+
+    Autorisé même si le jeton d'accès est expiré ou absent — on utilise
+    uniquement le refresh token pour retrouver la session à révoquer.
+    """
+
+    refresh_token: str
+
+
 class RegisterFromInviteRequest(BaseModel):
     """
     Inscription depuis un lien d'invitation personnelle.
@@ -246,3 +256,17 @@ class MeResponse(BaseModel):
     status: str
     joined_at: str | None
     profile_picture_url: str | None = None  # None si pas encore uploadé
+
+
+class SessionItemResponse(BaseModel):
+    """Entrée de la liste GET /auth/sessions.
+
+    L'``id`` renvoyé est l'identifiant public court — jamais le ``sid``
+    interne, qui vaut la clé Redis.
+    """
+
+    id: str
+    user_agent: str
+    created_at: str
+    last_seen: str
+    is_current: bool
