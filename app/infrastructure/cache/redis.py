@@ -86,6 +86,14 @@ async def cache_incr(key: str, ttl_seconds: int) -> int:
     return value
 
 
+async def cache_ttl(key: str) -> int:
+    """
+    Retourne le TTL restant d'une clé, en secondes.
+    -2 si la clé n'existe pas, -1 si elle n'expire jamais.
+    """
+    return int(await get_redis().ttl(key))
+
+
 # ── Clés standardisées ────────────────────────────────────────────────────────
 # CacheKeys centralise la construction des clés Redis.
 # Avantage : pas de typo dispersées dans le code, tout est ici.
@@ -113,8 +121,18 @@ class CacheKeys:
         return f"group_invite:{token}"
 
     @staticmethod
-    def rate_limit(ip: str, action: str) -> str:
-        return f"rate_limit:{action}:{ip}"
+    def login_attempts(identifier_hash: str) -> str:
+        """
+        Compteur d'échecs de login pour un identifiant.
+        ``identifier_hash`` : sha256(identifiant normalisé) — on ne stocke
+        jamais l'identifiant en clair dans Redis.
+        """
+        return f"login_attempts:{identifier_hash}"
+
+    @staticmethod
+    def login_block(identifier_hash: str) -> str:
+        """Verrou de 15 min sur un identifiant après trop d'échecs."""
+        return f"login_block:{identifier_hash}"
 
     @staticmethod
     def password_reset_code(email: str) -> str:

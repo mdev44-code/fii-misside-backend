@@ -208,3 +208,24 @@ class InvalidTokenError(AppException):
             status_code=401,
             error_code="INVALID_TOKEN",
         )
+
+
+class RateLimitError(AppException):
+    """
+    Trop de tentatives sur une action sensible (ex : /auth/login).
+
+    L'attribut ``retry_after`` (en secondes) est copié dans l'en-tête HTTP
+    ``Retry-After`` par le gestionnaire global d'exceptions (cf. app/main.py).
+    """
+
+    def __init__(
+        self,
+        message: str = "Trop de tentatives. Réessayez plus tard.",
+        retry_after: int = 60,
+    ) -> None:
+        super().__init__(
+            message=message,
+            status_code=429,
+            error_code="RATE_LIMITED",
+        )
+        self.retry_after = max(1, int(retry_after))

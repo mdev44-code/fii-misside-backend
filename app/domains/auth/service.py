@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import json
 import secrets
@@ -26,6 +27,7 @@ from app.infrastructure.cache.redis import (
     cache_get,
     cache_incr,
     cache_set,
+    cache_ttl,
 )
 from app.infrastructure.database.models import AuditLog, Member
 from app.infrastructure.email.sender import send_password_reset_email
@@ -40,6 +42,7 @@ from app.shared.exceptions import (
     ConflictError,
     InvalidTokenError,
     NotFoundError,
+    RateLimitError,
     UnauthorizedError,
 )
 
@@ -49,6 +52,25 @@ _PWD_RESET_CODE_TTL = 5 * 60  # code OTP valable 5 minutes
 _PWD_RESET_TOKEN_TTL = 10 * 60  # reset_token valable 10 minutes
 _PWD_RESET_COOLDOWN = 60  # anti-spam : délai entre deux demandes (s)
 _MAX_CODE_ATTEMPTS = 5  # tentatives max avant blocage
+
+# ── Limitation des tentatives de connexion ───────────────────────────────────
+# 5 échecs consécutifs sur un identifiant (normalisé en minuscules) → blocage
+# de 15 minutes. Le message et le comportement sont identiques pour un
+# identifiant inconnu : on ne révèle jamais si un compte existe.
+_LOGIN_MAX_ATTEMPTS = 5
+_LOGIN_BLOCK_TTL = 15 * 60
+_LOGIN_GENERIC_ERROR = "Identifiant ou mot de passe incorrect"
+_LOGIN_INACTIVE_MSG = "Votre compte est inactif ou suspendu. Contactez l'administrateur."
+_LOGIN_RATE_LIMIT_MSG = "Trop de tentatives de connexion. Réessayez dans quelques minutes."
+
+
+def _hash_identifier(identifier: str) -> str:
+    """sha256 d'un identifiant déjà normalisé (strip + lower).
+
+    L'identifiant brut (téléphone, email) n'est jamais stocké en clair
+    dans Redis — seul son empreinte sert de clé.
+    """
+    return hashlib.sha256(identifier.encode("utf-8")).hexdigest()
 
 
 def hash_password(password: str) -> str:
@@ -77,17 +99,45 @@ class AuthService:
         data: LoginRequest,
         ip_address: str | None = None,
     ) -> TokenResponse:
+        # L'identifiant est déjà normalisé par LoginRequest (.strip().lower()).
+        id_hash = _hash_identifier(data.identifier)
+        block_key = CacheKeys.login_block(id_hash)
+        attempts_key = CacheKeys.login_attempts(id_hash)
+
+        # Verrou actif ? → 429 avec Retry-After, sans toucher au compteur.
+        block_ttl = await cache_ttl(block_key)
+        if block_ttl > 0:
+            raise RateLimitError(message=_LOGIN_RATE_LIMIT_MSG, retry_after=block_ttl)
+
         member = await self._get_by_identifier(data.identifier)
-        if not member:
-            raise UnauthorizedError("Identifiant ou mot de passe incorrect")
 
+        # Le mot de passe est-il correct ? (identifiant inconnu → False)
+        password_ok = member is not None and verify_password(member.password_hash, data.password)
+
+        if not password_ok:
+            # Mauvais mot de passe — ou identifiant inconnu : même message,
+            # même compteur. L'API ne révèle pas si un compte existe tant
+            # que le mot de passe n'a pas été deviné.
+            attempts = await cache_incr(attempts_key, _LOGIN_BLOCK_TTL)
+            if attempts >= _LOGIN_MAX_ATTEMPTS:
+                await cache_set(block_key, "1", _LOGIN_BLOCK_TTL)
+                await cache_delete(attempts_key)
+                raise RateLimitError(
+                    message=_LOGIN_RATE_LIMIT_MSG,
+                    retry_after=_LOGIN_BLOCK_TTL,
+                )
+            raise UnauthorizedError(_LOGIN_GENERIC_ERROR)
+
+        # Mot de passe correct — mais le compte doit aussi être actif.
+        # On NE remet PAS le compteur à zéro et on NE crée AUCUNE session :
+        # un compte suspendu/inactif qui retrouve ses identifiants ne doit
+        # pas pouvoir « blanchir » un compteur monté par un attaquant, et
+        # il ne doit pas non plus se voir ouvrir de session.
         if member.status != MemberStatus.ACTIVE:
-            raise UnauthorizedError(
-                "Votre compte est inactif ou suspendu. Contactez l'administrateur."
-            )
+            raise UnauthorizedError(_LOGIN_INACTIVE_MSG)
 
-        if not verify_password(member.password_hash, data.password):
-            raise UnauthorizedError("Identifiant ou mot de passe incorrect")
+        # Succès complet : on peut nettoyer le compteur pour cet identifiant.
+        await cache_delete(attempts_key)
 
         tokens = await self._create_tokens_for(member)
         await self._log(member.id, AuditAction.LOGIN, "member", member.id, ip_address)

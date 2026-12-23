@@ -9,8 +9,25 @@ est manquante, l'application refuse de démarrer avec un message clair.
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Valeurs placeholder refusées pour JWT_SECRET_KEY en production.
+# Comparaison insensible à la casse (cf. _check_production_jwt_secret).
+_JWT_SECRET_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "changeme",
+        "change-me",
+        "secret",
+        "password",
+        "placeholder",
+        "example",
+        "test",
+        "default",
+    }
+)
+_JWT_SECRET_MIN_PROD = 32
+_JWT_SECRET_MIN_OTHER = 16
 
 
 class Settings(BaseSettings):
@@ -98,13 +115,47 @@ class Settings(BaseSettings):
     @classmethod
     def secret_key_must_be_strong(cls, v: str) -> str:
         """
-        @classmethod signifie que ce validator reçoit la classe, pas l'instance.
-        Il s'exécute avant la création de l'objet Settings.
-        Si la clé est trop courte, l'app refuse de démarrer.
+        Plancher valable hors production (dev, staging, test, CI).
+        La règle de production (≥ 32 caractères, pas une valeur
+        placeholder) est appliquée par _check_production_jwt_secret.
         """
-        if len(v) < 16:
-            raise ValueError("JWT_SECRET_KEY doit faire au moins 16 caractères")
+        if len(v) < _JWT_SECRET_MIN_OTHER:
+            raise ValueError(
+                f"JWT_SECRET_KEY doit faire au moins {_JWT_SECRET_MIN_OTHER} caractères"
+            )
         return v
+
+    @model_validator(mode="after")
+    def _check_production_jwt_secret(self) -> "Settings":
+        """
+        En production, resserre les contraintes sur JWT_SECRET_KEY :
+          - au moins 32 caractères ;
+          - ne pas contenir un mot placeholder évident (changeme,
+            secret, password, …), même noyé dans une chaîne plus
+            longue — on bloque ainsi les secrets du type
+            ``changeme-changeme-changeme-changeme``.
+
+        Les autres environnements (dev, staging, test, CI) gardent le
+        plancher de 16 caractères posé par secret_key_must_be_strong.
+        """
+        if self.environment != "production":
+            return self
+
+        if len(self.jwt_secret_key) < _JWT_SECRET_MIN_PROD:
+            raise ValueError(
+                f"JWT_SECRET_KEY doit faire au moins {_JWT_SECRET_MIN_PROD} caractères "
+                "en production."
+            )
+
+        lowered = self.jwt_secret_key.lower()
+        if any(placeholder in lowered for placeholder in _JWT_SECRET_PLACEHOLDERS):
+            raise ValueError(
+                "JWT_SECRET_KEY ressemble à une valeur placeholder "
+                "(changeme, secret, password, …) : interdit en production. "
+                "Générez un secret aléatoire (openssl rand -hex 32)."
+            )
+
+        return self
 
     # ── Properties calculées ──────────────────────────────────────────────────
     @property
