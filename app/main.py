@@ -94,6 +94,10 @@ def create_app() -> FastAPI:
         request: Request,
         exc: AppException,
     ) -> JSONResponse:
+        headers: dict[str, str] | None = None
+        retry_after = getattr(exc, "retry_after", None)
+        if retry_after is not None:
+            headers = {"Retry-After": str(retry_after)}
         return JSONResponse(
             status_code=exc.status_code,
             content=error_response(
@@ -103,6 +107,7 @@ def create_app() -> FastAPI:
                     "details": exc.details,
                 },
             ),
+            headers=headers,
         )
 
     @app.exception_handler(Exception)
