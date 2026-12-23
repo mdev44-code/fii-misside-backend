@@ -160,15 +160,15 @@ def extract_subject(token: str, expected_type: str = "access") -> str:
     return str(sub)
 
 
-def decode_token_unsafe(token: str) -> dict[str, Any]:
-    """Décode un JWT SANS vérifier ``exp`` (utile pour /auth/logout).
+def decode_refresh_token_allow_expired(token: str) -> dict[str, Any]:
+    """Décode un refresh token SANS vérifier ``exp`` (utile pour /auth/logout).
 
-    Le logout doit fonctionner même si le jeton envoyé est expiré :
-    on se contente d'en extraire ``sid`` pour révoquer la session
-    correspondante. La signature reste vérifiée.
+    La signature reste vérifiée (clé + algorithme), seul le contrôle de
+    l'expiration est désactivé. Le type du jeton est vérifié :
+    tout jeton dont ``type != "refresh"`` est rejeté.
     """
     try:
-        return jwt.decode(
+        payload = jwt.decode(
             token,
             settings.jwt_secret_key,
             algorithms=[settings.jwt_algorithm],
@@ -176,3 +176,10 @@ def decode_token_unsafe(token: str) -> dict[str, Any]:
         )
     except jwt.PyJWTError as exc:
         raise InvalidTokenError("Token invalide") from exc
+
+    if payload.get("type") != "refresh":
+        raise InvalidTokenError(
+            f"Type de token invalide. Attendu : 'refresh', reçu : '{payload.get('type')}'"
+        )
+
+    return payload

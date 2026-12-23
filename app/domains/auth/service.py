@@ -36,8 +36,8 @@ from app.infrastructure.email.sender import send_password_reset_email
 from app.infrastructure.security.jwt import (
     create_access_token,
     create_refresh_token,
+    decode_refresh_token_allow_expired,
     decode_token,
-    decode_token_unsafe,
 )
 from app.shared.enums import AuditAction, MemberStatus, Role
 from app.shared.exceptions import (
@@ -253,10 +253,8 @@ class AuthService:
         — le client peut supposer la déconnexion effective.
         """
         try:
-            payload = decode_token_unsafe(refresh_token)
+            payload = decode_refresh_token_allow_expired(refresh_token)
         except InvalidTokenError:
-            return
-        if payload.get("type") != "refresh":
             return
         sid = payload.get("sid")
         member_id = payload.get("sub")
