@@ -136,29 +136,107 @@ async def test_successful_login_resets_counter(fake_redis) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 4 — compte existant mais non actif : même traitement qu'un inconnu
+# 4 — compte existant mais non actif : la réponse dépend du mot de passe
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-async def test_inactive_account_does_not_leak_existence(fake_redis) -> None:
-    """Un compte suspendu ne doit pas se distinguer d'un identifiant inconnu."""
+async def test_inactive_account_wrong_password_looks_generic(fake_redis) -> None:
+    """Un mot de passe erroné renvoie le message générique quel que soit le statut.
+
+    Un attaquant ne doit rien apprendre tant qu'il n'a pas trouvé le mot de
+    passe : la réponse pour un compte suspendu avec mauvais mot de passe est
+    la même que pour un identifiant inconnu, et le compteur s'incrémente.
+    """
     member = _FakeMember(
         password="Str0ngP@ssword!",
         status=MemberStatus.SUSPENDED,
     )
     svc = _build_service(member=member)
-    req = LoginRequest(identifier="suspended@example.com", password="Str0ngP@ssword!")
+    req_bad = LoginRequest(identifier="suspended@example.com", password="wrong-password")
 
-    # Même avec le bon mot de passe, le statut non actif → échec générique.
     with pytest.raises(UnauthorizedError) as exc_info:
-        await svc.login(req)
+        await svc.login(req_bad)
     assert "Identifiant ou mot de passe incorrect" in exc_info.value.message
-    # Et bien sûr, le compteur s'incrémente comme pour un inconnu.
+
+    # Le compteur monte normalement : 3 échecs de plus puis blocage au 5e.
     for _ in range(3):
         with pytest.raises(UnauthorizedError):
-            await svc.login(req)
+            await svc.login(req_bad)
     with pytest.raises(RateLimitError):
-        await svc.login(req)
+        await svc.login(req_bad)
+
+    # Aucune session n'a été ouverte.
+    svc._create_tokens_for.assert_not_called()
+
+
+async def test_inactive_account_correct_password_shows_status(fake_redis) -> None:
+    """Avec le bon mot de passe, un compte non actif voit un message explicite.
+
+    Le compteur n'est ni incrémenté (ce n'est pas un échec d'authentification)
+    ni remis à zéro (sinon un attaquant qui connaît un mot de passe fuité
+    pourrait blanchir un verrou monté sur le même identifiant).
+    Aucune session n'est créée.
+    """
+    member = _FakeMember(
+        password="Str0ngP@ssword!",
+        status=MemberStatus.SUSPENDED,
+    )
+    svc = _build_service(member=member)
+    req_bad = LoginRequest(identifier="suspended@example.com", password="wrong-password")
+    req_good = LoginRequest(identifier="suspended@example.com", password="Str0ngP@ssword!")
+
+    # On monte le compteur à 3 avec des mauvais mots de passe.
+    for _ in range(3):
+        with pytest.raises(UnauthorizedError):
+            await svc.login(req_bad)
+
+    # Bon mot de passe + statut non actif → message explicite, pas 429.
+    with pytest.raises(UnauthorizedError) as exc_info:
+        await svc.login(req_good)
+    assert exc_info.value.status_code == 401
+    assert (
+        "inactif" in exc_info.value.message.lower() or "suspendu" in exc_info.value.message.lower()
+    )
+
+    # Pas de session, pas d'audit log de LOGIN.
+    svc._create_tokens_for.assert_not_called()
+    svc._log.assert_not_called()
+
+    # Compteur inchangé : il reste à 3. Deux nouveaux mauvais mots de passe
+    # déclenchent donc le blocage au 5e (3 + 2 = 5), pas au 7e.
+    with pytest.raises(UnauthorizedError):
+        await svc.login(req_bad)
+    with pytest.raises(RateLimitError):
+        await svc.login(req_bad)
+
+
+async def test_inactive_account_correct_password_does_not_reset_counter(fake_redis) -> None:
+    """Deuxième face du même garde-fou : pas de reset non plus.
+
+    4 mauvais mots de passe + 1 bon sur compte suspendu doivent laisser le
+    compteur à 4 : le 5e mauvais mot de passe suivant déclenche le blocage.
+    """
+    member = _FakeMember(
+        password="Str0ngP@ssword!",
+        status=MemberStatus.INACTIVE,
+    )
+    svc = _build_service(member=member)
+    req_bad = LoginRequest(identifier="inactive@example.com", password="wrong-password")
+    req_good = LoginRequest(identifier="inactive@example.com", password="Str0ngP@ssword!")
+
+    for _ in range(4):
+        with pytest.raises(UnauthorizedError):
+            await svc.login(req_bad)
+
+    with pytest.raises(UnauthorizedError) as exc_info:
+        await svc.login(req_good)
+    assert (
+        "inactif" in exc_info.value.message.lower() or "suspendu" in exc_info.value.message.lower()
+    )
+
+    # Compteur toujours à 4 → le prochain échec est le 5e et verrouille.
+    with pytest.raises(RateLimitError):
+        await svc.login(req_bad)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

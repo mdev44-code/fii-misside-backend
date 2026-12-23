@@ -60,6 +60,7 @@ _MAX_CODE_ATTEMPTS = 5  # tentatives max avant blocage
 _LOGIN_MAX_ATTEMPTS = 5
 _LOGIN_BLOCK_TTL = 15 * 60
 _LOGIN_GENERIC_ERROR = "Identifiant ou mot de passe incorrect"
+_LOGIN_INACTIVE_MSG = "Votre compte est inactif ou suspendu. Contactez l'administrateur."
 _LOGIN_RATE_LIMIT_MSG = "Trop de tentatives de connexion. Réessayez dans quelques minutes."
 
 
@@ -110,15 +111,13 @@ class AuthService:
 
         member = await self._get_by_identifier(data.identifier)
 
-        credentials_ok = (
-            member is not None
-            and member.status == MemberStatus.ACTIVE
-            and verify_password(member.password_hash, data.password)
-        )
+        # Le mot de passe est-il correct ? (identifiant inconnu → False)
+        password_ok = member is not None and verify_password(member.password_hash, data.password)
 
-        if not credentials_ok:
-            # Un échec sur un identifiant inconnu incrémente aussi le compteur :
-            # comportement et message identiques à ceux d'un compte existant.
+        if not password_ok:
+            # Mauvais mot de passe — ou identifiant inconnu : même message,
+            # même compteur. L'API ne révèle pas si un compte existe tant
+            # que le mot de passe n'a pas été deviné.
             attempts = await cache_incr(attempts_key, _LOGIN_BLOCK_TTL)
             if attempts >= _LOGIN_MAX_ATTEMPTS:
                 await cache_set(block_key, "1", _LOGIN_BLOCK_TTL)
@@ -129,7 +128,15 @@ class AuthService:
                 )
             raise UnauthorizedError(_LOGIN_GENERIC_ERROR)
 
-        # Succès : on remet le compteur à zéro pour cet identifiant.
+        # Mot de passe correct — mais le compte doit aussi être actif.
+        # On NE remet PAS le compteur à zéro et on NE crée AUCUNE session :
+        # un compte suspendu/inactif qui retrouve ses identifiants ne doit
+        # pas pouvoir « blanchir » un compteur monté par un attaquant, et
+        # il ne doit pas non plus se voir ouvrir de session.
+        if member.status != MemberStatus.ACTIVE:
+            raise UnauthorizedError(_LOGIN_INACTIVE_MSG)
+
+        # Succès complet : on peut nettoyer le compteur pour cet identifiant.
         await cache_delete(attempts_key)
 
         tokens = await self._create_tokens_for(member)
