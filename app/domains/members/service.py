@@ -21,7 +21,7 @@ from app.domains.members.schemas import (
     RegisterFromGroupInviteRequest,
     UpdateProfileRequest,
 )
-from app.infrastructure.cache.redis import CacheKeys, cache_set
+from app.infrastructure.cache.redis import CacheKeys, cache_delete, cache_set
 from app.infrastructure.database.models import AuditLog, GroupInvitation, Member
 from app.infrastructure.security.jwt import create_access_token, create_refresh_token
 from app.infrastructure.storage.s3 import delete_profile_picture, upload_profile_picture
@@ -170,6 +170,11 @@ class MemberService:
         old_status = member.status
         member.status = new_status
         await self._db.flush()
+
+        # Quand un membre n'est plus actif, on révoque son refresh token :
+        # la session existante ne pourra pas se prolonger au prochain /refresh.
+        if new_status != MemberStatus.ACTIVE:
+            await cache_delete(CacheKeys.refresh_token(str(member.id)))
 
         await self._log_with_diff(
             updated_by.id,
