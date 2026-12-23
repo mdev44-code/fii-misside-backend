@@ -248,26 +248,36 @@ class AuthService:
         """Révoque la session identifiée par le refresh token du corps.
 
         On accepte un token dont ``exp`` est dépassé : il reste exploitable
-        pour retrouver le ``sid`` à révoquer. Si le token est tout à fait
-        invalide (signature cassée, pas un JWT), on ignore silencieusement
-        — le client peut supposer la déconnexion effective.
+        pour retrouver le ``sid`` à révoquer. En revanche, un jti ancien
+        (ni le courant ni le précédent) est refusé : on ne révoque RIEN
+        pour éviter qu'un attaquant qui aurait capté un vieux jeton ne
+        puisse fermer la session courante légitime.
         """
         try:
             payload = decode_refresh_token_allow_expired(refresh_token)
         except InvalidTokenError:
             return
         sid = payload.get("sid")
+        jti = payload.get("jti")
         member_id = payload.get("sub")
         if not sid:
             return
 
         session = await session_store.get(sid)
-        await session_store.revoke(sid, member_id=member_id)
-        if not member_id and session is not None:
-            member_id = session.member_id
-        if member_id:
+        if session is None:
+            # Session déjà expirée ou révoquée : rien à faire, idempotent.
+            return
+
+        # Seuls le jti courant ou le précédent identifient la session
+        # courante : un jti ancien ne doit pas servir à tuer la session.
+        if jti not in (session.refresh_jti, session.refresh_jti_previous):
+            raise InvalidTokenError("Refresh token obsolète. Veuillez vous reconnecter.")
+
+        effective_member_id = member_id or session.member_id
+        await session_store.revoke(sid, member_id=effective_member_id)
+        if effective_member_id:
             try:
-                member_uuid = _uuid.UUID(member_id)
+                member_uuid = _uuid.UUID(effective_member_id)
             except (TypeError, ValueError):
                 return
             await self._log(member_uuid, AuditAction.LOGOUT, "member", member_uuid, ip_address)

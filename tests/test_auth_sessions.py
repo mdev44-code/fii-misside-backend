@@ -126,7 +126,12 @@ async def test_logout_invalidates_access_token_now(fake_redis) -> None:
 
 
 async def test_logout_accepts_expired_refresh_token(fake_redis) -> None:
-    """Le logout doit fonctionner même si le refresh token a expiré."""
+    """Le logout doit fonctionner même si le refresh token a expiré.
+
+    Le jti reste contrôlé : on forge un token expiré avec le JTI
+    COURANT de la session pour simuler un client qui a attendu avant
+    de cliquer « se déconnecter ».
+    """
     import jwt as _jwt
 
     member = _FakeMember()
@@ -136,13 +141,13 @@ async def test_logout_accepts_expired_refresh_token(fake_redis) -> None:
         user_agent="UA",
     )
     sid = decode_token(tokens.access_token)["sid"]
+    session = await session_store.get(sid)
 
-    # On forge un refresh token « expiré » avec les mêmes sid + sub.
     expired = _jwt.encode(
         {
             "sub": member.id,
             "sid": sid,
-            "jti": "whatever",
+            "jti": session.refresh_jti,
             "type": "refresh",
             "iat": datetime.now(UTC) - timedelta(days=100),
             "exp": datetime.now(UTC) - timedelta(days=1),
@@ -153,6 +158,84 @@ async def test_logout_accepts_expired_refresh_token(fake_redis) -> None:
 
     await svc.logout(expired)
     assert await session_store.get(sid) is None
+
+
+async def test_logout_refuses_ancient_jti_without_touching_session(fake_redis) -> None:
+    """Un jti ni courant ni précédent est refusé sans révoquer la session."""
+    import jwt as _jwt
+
+    member = _FakeMember()
+    svc = _service(member)
+    tokens = await svc.login(
+        LoginRequest(identifier="alice@example.com", password="Str0ngP@ssword!"),
+        user_agent="UA",
+    )
+    sid = decode_token(tokens.access_token)["sid"]
+
+    # Jeton bien signé, bon sid, mais jti inconnu de la session.
+    rogue = _jwt.encode(
+        {
+            "sub": member.id,
+            "sid": sid,
+            "jti": "forged-jti",
+            "type": "refresh",
+            "iat": datetime.now(UTC),
+            "exp": datetime.now(UTC) + timedelta(days=1),
+        },
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+    )
+
+    with pytest.raises(InvalidTokenError):
+        await svc.logout(rogue)
+
+    # La session courante survit : l'attaquant ne peut pas la tuer.
+    assert await session_store.get(sid) is not None
+
+
+async def test_logout_rejects_access_token_in_body(fake_redis) -> None:
+    """Un jeton de type ``access`` ne doit JAMAIS déclencher un logout
+    (decode_refresh_token_allow_expired exige type == 'refresh')."""
+    member = _FakeMember()
+    svc = _service(member)
+    tokens = await svc.login(
+        LoginRequest(identifier="alice@example.com", password="Str0ngP@ssword!"),
+        user_agent="UA",
+    )
+    sid = decode_token(tokens.access_token)["sid"]
+
+    # Un access token au bon format, bien signé, mais type=access.
+    await svc.logout(tokens.access_token)
+    # Rien n'est révoqué : l'ignorance est silencieuse.
+    assert await session_store.get(sid) is not None
+
+
+async def test_get_current_member_fails_closed_on_redis_error(fake_redis) -> None:
+    """Si Redis lève pendant la lecture de la session → 401 (fail-closed)."""
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from app.dependencies import get_current_member
+
+    member = _FakeMember()
+    svc = _service(member)
+    tokens = await svc.login(
+        LoginRequest(identifier="alice@example.com", password="Str0ngP@ssword!"),
+        user_agent="UA",
+    )
+
+    async def boom(_key):  # noqa: D401 — short helper
+        raise RedisConnectionError("Redis is down")
+
+    fake_redis.hgetall = boom
+
+    db = MagicMock()
+    creds = MagicMock(credentials=tokens.access_token)
+    req = MagicMock()
+    req.url.path = "/api/v1/members/me"
+    req.state = MagicMock()
+
+    with pytest.raises(UnauthorizedError):
+        await get_current_member(request=req, credentials=creds, db=db)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -280,9 +363,7 @@ async def test_refresh_grace_window_returns_current_token(fake_redis) -> None:
     after = await session_store.get(sid)
     assert after is not None, "La session doit être conservée."
     assert before.refresh_jti == after.refresh_jti, "Pas de nouvelle rotation."
-    assert decode_token(replay.refresh_token, expected_type="refresh")[
-        "jti"
-    ] == after.refresh_jti
+    assert decode_token(replay.refresh_token, expected_type="refresh")["jti"] == after.refresh_jti
 
 
 # ─────────────────────────────────────────────────────────────────────────────
