@@ -94,23 +94,56 @@ async def cache_ttl(key: str) -> int:
     return int(await get_redis().ttl(key))
 
 
+async def cache_expire(key: str, ttl_seconds: int) -> bool:
+    """Prolonge (ou réduit) le TTL d'une clé existante."""
+    return bool(await get_redis().expire(key, ttl_seconds))
+
+
+async def cache_sadd(key: str, *members: str) -> int:
+    """Ajoute un ou plusieurs membres à un Set Redis."""
+    if not members:
+        return 0
+    return int(await get_redis().sadd(key, *members))
+
+
+async def cache_srem(key: str, *members: str) -> int:
+    """Retire un ou plusieurs membres d'un Set Redis."""
+    if not members:
+        return 0
+    return int(await get_redis().srem(key, *members))
+
+
+async def cache_smembers(key: str) -> set[str]:
+    """Retourne l'ensemble des membres du Set (vide si clé absente)."""
+    members = await get_redis().smembers(key)
+    return set(members) if members else set()
+
+
 # ── Clés standardisées ────────────────────────────────────────────────────────
 # CacheKeys centralise la construction des clés Redis.
 # Avantage : pas de typo dispersées dans le code, tout est ici.
-# Ex : au lieu d'écrire f"refresh_token:{member_id}" partout,
-#      on écrit CacheKeys.refresh_token(member_id)
+# Ex : CacheKeys.session(sid), CacheKeys.invitation_token(token).
 
 
 class CacheKeys:
     """Fabrique de clés Redis — nommage cohérent et centralisé."""
 
     @staticmethod
-    def refresh_token(member_id: str) -> str:
+    def session(sid: str) -> str:
         """
-        Clé pour le refresh token d'un membre.
-        Exemple : "refresh_token:550e8400-e29b-41d4-a716-446655440000"
+        Clé d'une session par appareil.
+        Contient member_id, created_at, last_seen, user_agent tronqué,
+        idle_ttl_seconds, jti courant / précédent, date de rotation.
         """
-        return f"refresh_token:{member_id}"
+        return f"session:{sid}"
+
+    @staticmethod
+    def member_sessions(member_id: str) -> str:
+        """
+        Set Redis listant les sid d'un membre, pour révocation groupée
+        et pour l'endpoint GET /auth/sessions.
+        """
+        return f"member_sessions:{member_id}"
 
     @staticmethod
     def invitation_token(token: str) -> str:
