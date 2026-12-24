@@ -3,6 +3,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Integer,
@@ -23,6 +24,13 @@ from app.infrastructure.database.base import Base, TimestampMixin, UUIDMixin
 # ─────────────────────────────────────────────────────────────────────────────
 class Member(Base, UUIDMixin, TimestampMixin):
     __tablename__ = "members"
+
+    __table_args__ = (
+        CheckConstraint(
+            r"phone_number ~ '^\+[0-9]{8,15}$'",
+            name="ck_members_phone_e164",
+        ),
+    )
 
     full_name: Mapped[str] = mapped_column(String(150), nullable=False)
 
