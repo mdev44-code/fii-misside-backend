@@ -157,9 +157,7 @@ class Settings(BaseSettings):
         Les codes ISO sont normalisés en majuscules (``sn`` → ``SN``).
         """
         allowed = {
-            code.strip().upper()
-            for code in self.phone_allowed_regions.split(",")
-            if code.strip()
+            code.strip().upper() for code in self.phone_allowed_regions.split(",") if code.strip()
         }
         if not allowed:
             raise ValueError(
@@ -236,9 +234,7 @@ class Settings(BaseSettings):
     def phone_allowed_regions_set(self) -> frozenset[str]:
         """Codes ISO-3166 alpha-2 acceptés pour les numéros stockés."""
         return frozenset(
-            code.strip().upper()
-            for code in self.phone_allowed_regions.split(",")
-            if code.strip()
+            code.strip().upper() for code in self.phone_allowed_regions.split(",") if code.strip()
         )
 
 

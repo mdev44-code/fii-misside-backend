@@ -91,21 +91,16 @@ def canonicalize_phone(value: str, default_region: str | None = None) -> str:
         parsed = phonenumbers.parse(cleaned, region)
     except phonenumbers.NumberParseException as exc:
         raise ValueError(
-            "Numéro de téléphone invalide. Utilisez le format international "
-            "(ex. +221771234567)."
+            "Numéro de téléphone invalide. Utilisez le format international (ex. +221771234567)."
         ) from exc
 
     if not phonenumbers.is_valid_number(parsed):
-        raise ValueError(
-            "Numéro de téléphone invalide. Vérifiez l'indicatif et la longueur."
-        )
+        raise ValueError("Numéro de téléphone invalide. Vérifiez l'indicatif et la longueur.")
 
     detected_region = phonenumbers.region_code_for_number(parsed)
     allowed = settings.phone_allowed_regions_set
     if detected_region not in allowed:
         allowed_sorted = ", ".join(sorted(allowed))
-        raise ValueError(
-            f"Indicatif non autorisé. Pays acceptés : {allowed_sorted}."
-        )
+        raise ValueError(f"Indicatif non autorisé. Pays acceptés : {allowed_sorted}.")
 
     return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
