@@ -31,7 +31,16 @@ class LoginRequest(BaseModel):
     @field_validator("identifier")
     @classmethod
     def normalize_identifier(cls, v: str) -> str:
-        return v.strip().lower()
+        """Normalisation minimale : strip() seul, et .lower() si c'est un email.
+
+        La canonicalisation d'un numéro de téléphone se fait dans le service
+        de login : une saisie invalide ne doit pas remonter en 422 (sinon on
+        révèle que l'identifiant ressemble à un numéro). Elle doit tomber
+        dans le flux générique « identifiant ou mot de passe incorrect »
+        avec incrément du compteur.
+        """
+        v = v.strip()
+        return v.lower() if "@" in v else v
 
     @field_validator("password")
     @classmethod

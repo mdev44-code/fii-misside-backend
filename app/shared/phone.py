@@ -29,14 +29,24 @@ _WHITESPACE_CHARS = (" ", "\t", "\u00a0", "\u202f")
 _SEPARATOR_CHARS = ("-", ".", "(", ")")
 
 
-def _clean(value: str) -> str:
-    """Retire espaces (y compris insécables), tirets, points et parenthèses."""
-    cleaned = value.strip()
+def clean_phone(value: str) -> str:
+    """Retire espaces (y compris insécables), tirets, points et parenthèses.
+
+    Exposé pour le login : même quand ``canonicalize_phone`` échoue, le
+    service de login hache cette forme nettoyée pour que le compteur du
+    limiteur soit cohérent entre deux saisies équivalentes du même numéro
+    (``+221 77 123 45 67`` et ``+221771234567`` tombent sur la même clé).
+    """
+    cleaned = value.strip() if isinstance(value, str) else ""
     for ch in _WHITESPACE_CHARS:
         cleaned = cleaned.replace(ch, "")
     for ch in _SEPARATOR_CHARS:
         cleaned = cleaned.replace(ch, "")
     return cleaned
+
+
+# Alias interne pour les appels de ce module.
+_clean = clean_phone
 
 
 def canonicalize_phone(value: str, default_region: str | None = None) -> str:
