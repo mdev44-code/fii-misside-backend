@@ -121,6 +121,17 @@ class Settings(BaseSettings):
     first_admin_email: str = ""
     first_admin_password: str = ""
 
+    # ── Numéros de téléphone ──────────────────────────────────────────────────
+    # Régions ISO-3166 alpha-2 acceptées pour les numéros stockés (CSV sans
+    # espace). La canonicalisation (cf. app/shared/phone.py) rejette tout
+    # numéro dont la région n'est pas dans cette liste.
+    phone_allowed_regions: str = "SN,GN"
+    # Région appliquée quand l'identifiant du login est un numéro local (sans
+    # indicatif +221 / +224). Les écritures (inscription, profil, seed) ne
+    # tombent JAMAIS sur ce défaut : elles exigent un numéro international.
+    # Doit faire partie de PHONE_ALLOWED_REGIONS, sinon le démarrage échoue.
+    phone_default_region: str = "SN"
+
     # ── Validators ───────────────────────────────────────────────────────────
     @field_validator("jwt_secret_key")
     @classmethod
@@ -135,6 +146,36 @@ class Settings(BaseSettings):
                 f"JWT_SECRET_KEY doit faire au moins {_JWT_SECRET_MIN_OTHER} caractères"
             )
         return v
+
+    @model_validator(mode="after")
+    def _check_phone_regions(self) -> "Settings":
+        """La région par défaut doit faire partie des régions autorisées.
+
+        Sans cette garde, un numéro local au login passerait par une région
+        que les écritures n'acceptent pas : les clés de limiteur et les
+        lookups BDD cesseraient d'être cohérents entre login et inscription.
+        Les codes ISO sont normalisés en majuscules (``sn`` → ``SN``).
+        """
+        allowed = {
+            code.strip().upper()
+            for code in self.phone_allowed_regions.split(",")
+            if code.strip()
+        }
+        if not allowed:
+            raise ValueError(
+                "PHONE_ALLOWED_REGIONS doit contenir au moins un code région "
+                "ISO-3166 alpha-2 (ex. 'SN,GN')."
+            )
+        self.phone_allowed_regions = ",".join(sorted(allowed))
+
+        default_region = self.phone_default_region.strip().upper()
+        if default_region not in allowed:
+            raise ValueError(
+                f"PHONE_DEFAULT_REGION='{self.phone_default_region}' doit faire "
+                f"partie de PHONE_ALLOWED_REGIONS ({sorted(allowed)})."
+            )
+        self.phone_default_region = default_region
+        return self
 
     @model_validator(mode="after")
     def _check_production_jwt_secret(self) -> "Settings":
@@ -190,6 +231,15 @@ class Settings(BaseSettings):
     def passive_paths_set(self) -> frozenset[str]:
         """Retourne les chemins passifs sous forme d'ensemble, vides ignorés."""
         return frozenset(p.strip() for p in self.session_passive_paths.split(",") if p.strip())
+
+    @property
+    def phone_allowed_regions_set(self) -> frozenset[str]:
+        """Codes ISO-3166 alpha-2 acceptés pour les numéros stockés."""
+        return frozenset(
+            code.strip().upper()
+            for code in self.phone_allowed_regions.split(",")
+            if code.strip()
+        )
 
 
 # ── Instance unique ───────────────────────────────────────────────────────────
