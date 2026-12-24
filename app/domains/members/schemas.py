@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field, field_validator
 
 from app.shared.enums import Role
+from app.shared.phone import canonicalize_phone
 
 # ─────────────────────────────────────────────────────────────────────────────
 # REQUESTS
@@ -60,11 +61,10 @@ class UpdateProfileRequest(BaseModel):
     @field_validator("phone_number")
     @classmethod
     def phone_not_empty(cls, v: str | None) -> str | None:
-        if v is not None:
-            v = v.strip().replace(" ", "")
-            if len(v) < 8:
-                raise ValueError("Le numéro de téléphone est invalide")
-        return v
+        if v is None:
+            return None
+        # PATCH : canonicalisation E.164 obligatoire — même règle que l'inscription.
+        return canonicalize_phone(v, default_region=None)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -266,3 +266,8 @@ class RegisterFromGroupInviteRequest(BaseModel):
         max_length=128,
         description="Mot de passe (minimum 8 caractères)",
     )
+
+    @field_validator("phone_number")
+    @classmethod
+    def validate_phone(cls, v: str) -> str:
+        return canonicalize_phone(v, default_region=None)

@@ -2,31 +2,12 @@ import re
 
 from pydantic import BaseModel, field_validator
 
-ALLOWED_COUNTRY_CODES = ("+221", "+224")
+from app.shared.phone import canonicalize_phone
 
 
 def _validate_phone(v: str) -> str:
-    cleaned = v.strip().replace(" ", "").replace("-", "")
-
-    if cleaned.startswith("+"):
-        # Numéro complet fourni — vérifie l'indicatif
-        if not any(cleaned.startswith(code) for code in ALLOWED_COUNTRY_CODES):
-            raise ValueError("Indicatif non autorisé. Utilisez +221 (Sénégal) ou +224 (Guinée).")
-        digits_after = cleaned[4:]
-        if not digits_after.isdigit():
-            raise ValueError("Le numéro ne doit contenir que des chiffres après l'indicatif.")
-        if len(digits_after) < 7 or len(digits_after) > 10:
-            raise ValueError(
-                "Numéro invalide (longueur attendue : 7-10 chiffres après l'indicatif)."
-            )
-        return cleaned
-
-    # Chiffres locaux — on accepte, le frontend aura déjà préfixé l'indicatif
-    if not cleaned.isdigit():
-        raise ValueError("Le numéro ne doit contenir que des chiffres.")
-    if len(cleaned) < 7 or len(cleaned) > 10:
-        raise ValueError("Numéro invalide.")
-    return cleaned
+    """Validateur unique des numéros aux écritures : exige le format international."""
+    return canonicalize_phone(v, default_region=None)
 
 
 def _validate_email(v: str | None) -> str | None:
