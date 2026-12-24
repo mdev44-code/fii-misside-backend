@@ -10,6 +10,7 @@ from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatc
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.domains.auth.schemas import (
     ChangePasswordRequest,
     ForgotPasswordRequest,
@@ -49,6 +50,7 @@ from app.shared.exceptions import (
     RateLimitError,
     UnauthorizedError,
 )
+from app.shared.phone import canonicalize_phone, clean_phone
 
 _hasher = PasswordHasher()
 # ── Réinitialisation de mot de passe ─────────────────────────────────────────
@@ -110,8 +112,16 @@ class AuthService:
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> TokenResponse:
-        # L'identifiant est déjà normalisé par LoginRequest (.strip().lower()).
-        id_hash = _hash_identifier(data.identifier)
+        # Normalisation de l'identifiant :
+        #  - un email a déjà été strip().lower() par LoginRequest ;
+        #  - un numéro passe par canonicalize_phone(PHONE_DEFAULT_REGION) pour
+        #    que la forme locale et la forme internationale partagent la même
+        #    clé de limiteur et retrouvent le même membre en base.
+        #  - si la canonicalisation échoue, on garde la forme nettoyée pour
+        #    hacher le compteur (cohérence entre deux saisies équivalentes)
+        #    et on continue dans le flux générique « inconnu ».
+        lookup_identifier, counter_identifier = self._normalize_login_identifier(data.identifier)
+        id_hash = _hash_identifier(counter_identifier)
         block_key = CacheKeys.login_block(id_hash)
         attempts_key = CacheKeys.login_attempts(id_hash)
 
@@ -120,7 +130,11 @@ class AuthService:
         if block_ttl > 0:
             raise RateLimitError(message=_LOGIN_RATE_LIMIT_MSG, retry_after=block_ttl)
 
-        member = await self._get_by_identifier(data.identifier)
+        member = (
+            await self._get_by_identifier(lookup_identifier)
+            if lookup_identifier is not None
+            else None
+        )
 
         # Le mot de passe est-il correct ? (identifiant inconnu → False)
         password_ok = member is not None and verify_password(member.password_hash, data.password)
@@ -631,6 +645,35 @@ class AuthService:
     # ─────────────────────────────────────────────────────────────────────────
     # MÉTHODES PRIVÉES
     # ─────────────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _normalize_login_identifier(identifier: str) -> tuple[str | None, str]:
+        """Prépare l'identifiant du login pour le limiteur et pour la BDD.
+
+        Retourne ``(lookup, counter)`` où :
+          - ``lookup`` est la valeur à comparer en BDD (``None`` si la saisie
+            ressemble à un numéro mais ne peut pas être canonicalisée : on
+            ne risque pas un match improbable, on tombe dans « inconnu ») ;
+          - ``counter`` est la valeur à hacher pour la clé du limiteur. On
+            veut que ``77 123 45 67`` et ``+221771234567`` tombent sur la
+            même clé — donc on utilise la forme E.164 quand on l'a, et à
+            défaut le texte nettoyé (espaces insécables inclus) pour que
+            deux saisies équivalentes du même numéro invalide se cumulent.
+
+        Un email a déjà été strip().lower() par ``LoginRequest`` : on ne le
+        retouche pas ici.
+        """
+        if "@" in identifier:
+            return identifier, identifier
+
+        try:
+            canonical = canonicalize_phone(
+                identifier,
+                default_region=settings.phone_default_region,
+            )
+        except ValueError:
+            return None, clean_phone(identifier)
+        return canonical, canonical
 
     async def _get_by_identifier(self, identifier: str) -> Member | None:
         """Cherche un membre par téléphone OU email."""

@@ -55,6 +55,13 @@ apscheduler = ">=3.11.2,<4.0.0"
 # HTTP client (utilisé en prod pour le healthcheck)
 httpx = "^0.28.1"
 
+# ── Téléphones ────────────────────────────────────────────────────────────────
+# phonenumbers (port Python de libphonenumber de Google) : parse, valide et
+# canonicalise les numéros de téléphone (E.164). Utilisé pour normaliser tous
+# les numéros stockés (inscription, profil, seed) et pour transformer un
+# numéro local en forme internationale au login (même clé que la BDD).
+phonenumbers = "^9.0.0"
+
 # ── Utilitaires ───────────────────────────────────────────────────────────────
 python-dateutil = "^2.9.0"
 pytz = "^2026.2"
