@@ -29,6 +29,7 @@ from app.shared.enums import (
 )
 from app.shared.exceptions import (
     BusinessRuleError,
+    ConflictError,
     NotFoundError,
 )
 
@@ -78,7 +79,23 @@ class TreasuryService:
         initial_balance: float,
         treasurer: Member,
     ) -> BalanceResponse:
-        balance = await self._get_or_create_balance()
+        """Initialise la caisse pour la première (et unique) fois.
+
+        Verrouille la ligne de solde avec ``SELECT ... FOR UPDATE`` pour
+        empêcher deux initialisations concurrentes. Si ``initialized_at``
+        n'est pas null, lève ``ConflictError`` sans rien modifier ni
+        journaliser : la caisse ne peut être initialisée qu'une seule fois.
+        """
+        # Verrou de ligne : empêche deux initialisations simultanées.
+        result = await self._db.execute(select(TreasuryBalance).with_for_update())
+        balance = result.scalar_one_or_none()
+
+        if balance is None:
+            balance = TreasuryBalance(balance=0, initial_balance=0)
+            self._db.add(balance)
+            await self._db.flush()  # génère l'UUID sans committer
+        elif balance.initialized_at is not None:
+            raise ConflictError("La caisse a déjà été initialisée")
 
         old_balance = float(balance.balance)
         balance.balance = initial_balance

@@ -70,11 +70,12 @@ async def initialize_balance(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Initialise ou réinitialise la caisse avec le solde réel.
+    Initialise la caisse avec le solde réel.
     Réservé au comptable et aux administrateurs.
 
-    À utiliser une fois au démarrage pour synchroniser l'app
+    À utiliser une seule fois au démarrage pour synchroniser l'app
     avec l'argent déjà collecté avant la digitalisation.
+    Toute tentative ultérieure est refusée (HTTP 409).
     """
     service = TreasuryService(db)
     balance = await service.initialize_balance(
