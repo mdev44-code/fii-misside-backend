@@ -13,12 +13,12 @@ from app.domains.contributions.schemas import (
     TreasurerAddContributionRequest,
     UpdateAssociationSettingsRequest,
 )
+from app.domains.treasury.service import require_initialized_balance
 from app.infrastructure.database.models import (
     AssociationSettings,
     Contribution,
     Member,
     Transaction,
-    TreasuryBalance,
 )
 from app.shared.enums import ContributionStatus, MemberStatus
 from app.shared.exceptions import BusinessRuleError, ConflictError, NotFoundError
@@ -372,14 +372,8 @@ class ContributionService:
                 f"pour {month:02d}/{year}"
             )
 
-        # ── 5. Charge le solde de la caisse ────────────────────────────────
-        balance_result = await self._db.execute(select(TreasuryBalance))
-        treasury = balance_result.scalar_one_or_none()
-        if not treasury:
-            raise BusinessRuleError(
-                "La caisse n'a pas encore été initialisée. Veuillez d'abord initialiser la caisse."
-            )
-
+        # ── 5. Verrou + garde : la caisse DOIT être initialisée ────────────
+        treasury = await require_initialized_balance(self._db)
         new_balance = float(treasury.balance) + amount
 
         # ── 6. Crée la transaction ──────────────────────────────────────────

@@ -16,6 +16,7 @@ from app.domains.families.schemas import (
     UpdateFamilyRequest,
 )
 from app.domains.notifications.service import NotificationService
+from app.domains.treasury.service import require_initialized_balance
 from app.infrastructure.database.models import (
     AssociationSettings,
     Contribution,
@@ -23,7 +24,6 @@ from app.infrastructure.database.models import (
     FamilyMember,
     Member,
     Transaction,
-    TreasuryBalance,
 )
 from app.shared.enums import ContributionStatus, MemberStatus
 from app.shared.exceptions import (
@@ -236,15 +236,8 @@ class FamilyService:
         if contribution_mode == "fixed" and settings.fixed_amount:
             expected_amount = float(settings.fixed_amount)
 
-        # ── 3. Charge et met à jour la caisse ──────────────────────────────
-        treasury_result = await self._db.execute(select(TreasuryBalance))
-        treasury = treasury_result.scalar_one_or_none()
-        if not treasury:
-            raise BusinessRuleError(
-                "La caisse n'est pas initialisée. "
-                "Initialisez le solde avant d'enregistrer des cotisations."
-            )
-
+        # ── 3. Verrou + garde : la caisse DOIT être initialisée ────────────
+        treasury = await require_initialized_balance(self._db)
         current_balance = float(treasury.balance)
         new_balance = current_balance + data.total_amount
 

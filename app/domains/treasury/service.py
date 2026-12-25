@@ -51,6 +51,35 @@ _STATUS_LABELS: dict[ProjectStatus, str] = {
 }
 
 
+# Message unique pour tous les refus liés à une caisse non initialisée.
+# Utilisé par la garde ``require_initialized_balance`` ci-dessous.
+_UNINITIALIZED_MESSAGE = "Initialisez d'abord la caisse."
+
+
+async def require_initialized_balance(db: AsyncSession) -> TreasuryBalance:
+    """Charge la ligne de solde avec un verrou ``FOR UPDATE`` et exige l'init.
+
+    Garde unique utilisée AVANT toute écriture qui touche à la caisse :
+    confirmation d'un dépôt, enregistrement d'une dépense, création d'une
+    cotisation par le comptable, cotisation familiale.
+
+    - Verrouille la ligne ``treasury_balance`` (``SELECT ... FOR UPDATE``)
+      pour sérialiser les mouvements concurrents sur le solde.
+    - Refuse (``ConflictError`` → HTTP 409) si la table est vide ou si
+      ``initialized_at`` est null : la caisse n'est pas initialisée.
+    - Ne modifie rien : si le refus se déclenche, l'appelant n'a rien
+      écrit — la session reste propre.
+
+    Retourne la ligne ``TreasuryBalance`` verrouillée, prête à être
+    lue puis mutée par l'appelant.
+    """
+    result = await db.execute(select(TreasuryBalance).with_for_update())
+    balance = result.scalar_one_or_none()
+    if balance is None or balance.initialized_at is None:
+        raise ConflictError(_UNINITIALIZED_MESSAGE)
+    return balance
+
+
 class TreasuryService:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
@@ -152,8 +181,8 @@ class TreasuryService:
         if not member:
             raise NotFoundError("Membre", data.member_id)
 
-        # 2. Récupère la caisse
-        balance = await self._get_or_create_balance()
+        # 2. Verrou + garde : la caisse DOIT être initialisée.
+        balance = await require_initialized_balance(self._db)
         current_balance = float(balance.balance)
         new_balance = current_balance + data.amount
 
@@ -221,7 +250,8 @@ class TreasuryService:
         data: ExpenseRequest,
         treasurer: Member,
     ) -> TransactionResponse:
-        balance = await self._get_or_create_balance()
+        # Verrou + garde : la caisse DOIT être initialisée avant tout débit.
+        balance = await require_initialized_balance(self._db)
         current_balance = float(balance.balance)
 
         if data.amount > current_balance:
