@@ -45,6 +45,24 @@ async def get_balance(
     return success_response(data=balance.model_dump())
 
 
+@router.get("/summary")
+async def get_summary(
+    current_member=Depends(get_current_member),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Résumé agrégé de la caisse pour le dashboard :
+      - cotisations (dépôts confirmés) du mois en cours UTC
+      - total des dépenses confirmées (toutes dates confondues)
+
+    Accessible à tous les membres (transparence financière).
+    """
+    service = TreasuryService(db)
+    summary = await service.get_summary()
+
+    return success_response(data=summary.model_dump())
+
+
 @router.post("/init", dependencies=[Depends(require_treasurer)])
 async def initialize_balance(
     data: InitBalanceRequest,

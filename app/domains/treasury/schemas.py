@@ -108,6 +108,26 @@ class BalanceResponse(BaseModel):
     initialized_by_name: str | None  # nom du comptable qui a initialisé
 
 
+class TreasurySummaryResponse(BaseModel):
+    """
+    Résumé agrégé de la caisse.
+    Retourné par GET /treasury/summary.
+
+    month, year                : mois courant en UTC (= Africa/Dakar)
+    month_contributions        : somme des dépôts confirmés du mois courant
+    month_contributions_count  : nombre de ces dépôts
+    total_expenses             : somme de toutes les dépenses confirmées
+    expenses_count             : nombre total de dépenses confirmées
+    """
+
+    month: int
+    year: int
+    month_contributions: float
+    month_contributions_count: int
+    total_expenses: float
+    expenses_count: int
+
+
 class TransactionResponse(BaseModel):
     """
     Représentation d'une transaction (dépôt, dépense ou ajustement).
