@@ -1,7 +1,7 @@
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domains.notifications.service import NotificationService
@@ -10,6 +10,7 @@ from app.domains.treasury.schemas import (
     ConfirmDepositRequest,
     ExpenseRequest,
     TransactionResponse,
+    TreasurySummaryResponse,
 )
 from app.infrastructure.database.models import (
     AuditLog,
@@ -291,14 +292,68 @@ class TreasuryService:
             initialized_by_name=initialized_by_name,
         )
 
+    @staticmethod
+    def _current_month_window(now: datetime) -> tuple[datetime, datetime]:
+        """
+        Retourne [1er du mois courant, 1er du mois suivant[ en UTC.
+        Gère décembre → janvier (incrémentation de l'année).
+        """
+        start = datetime(now.year, now.month, 1, tzinfo=UTC)
+        if now.month == 12:
+            end = datetime(now.year + 1, 1, 1, tzinfo=UTC)
+        else:
+            end = datetime(now.year, now.month + 1, 1, tzinfo=UTC)
+        return start, end
+
+    async def get_summary(self) -> TreasurySummaryResponse:
+        """
+        Résumé agrégé de la caisse :
+          - cotisations (dépôts confirmés) du mois courant UTC
+          - total des dépenses confirmées (sans limite de date)
+
+        Calculs effectués côté SQL (SUM/COUNT) pour ne pas charger
+        les transactions en mémoire. coalesce(..., 0) pour éviter NULL.
+        """
+        now = datetime.now(UTC)
+        start, end = self._current_month_window(now)
+
+        deposit_stmt = select(
+            func.coalesce(func.sum(Transaction.amount), 0),
+            func.count(Transaction.id),
+        ).where(
+            Transaction.type == TransactionType.DEPOSIT,
+            Transaction.status == TransactionStatus.CONFIRMED,
+            Transaction.performed_at >= start,
+            Transaction.performed_at < end,
+        )
+        deposit_result = await self._db.execute(deposit_stmt)
+        month_sum, month_count = deposit_result.one()
+
+        expense_stmt = select(
+            func.coalesce(func.sum(Transaction.amount), 0),
+            func.count(Transaction.id),
+        ).where(
+            Transaction.type == TransactionType.EXPENSE,
+            Transaction.status == TransactionStatus.CONFIRMED,
+        )
+        expense_result = await self._db.execute(expense_stmt)
+        total_sum, total_count = expense_result.one()
+
+        return TreasurySummaryResponse(
+            month=now.month,
+            year=now.year,
+            month_contributions=float(month_sum or 0),
+            month_contributions_count=int(month_count or 0),
+            total_expenses=float(total_sum or 0),
+            expenses_count=int(total_count or 0),
+        )
+
     async def get_transactions(
         self,
         limit: int = 50,
         offset: int = 0,
         transaction_type: str | None = None,
     ) -> tuple[list[TransactionResponse], int]:
-        from sqlalchemy import func
-
         # Requête principale
         stmt = select(Transaction)
         count_stmt = select(func.count(Transaction.id))
