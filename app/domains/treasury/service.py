@@ -1,11 +1,17 @@
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domains.notifications.service import NotificationService
 from app.domains.treasury.schemas import (
+    ArrearsListResponse,
+    ArrearsMemberResponse,
+    ArrearsMonth,
+    ArrearsMonthTransactionResponse,
+    ArrearsPaymentRequest,
+    ArrearsPaymentResponse,
     BalanceResponse,
     ConfirmDepositRequest,
     EligibleFamilyResponse,
@@ -15,6 +21,7 @@ from app.domains.treasury.schemas import (
     TreasurySummaryResponse,
 )
 from app.infrastructure.database.models import (
+    AssociationSettings,
     AuditLog,
     Contribution,
     Family,
@@ -418,20 +425,37 @@ class TreasuryService:
           - cotisations (dépôts confirmés) du mois courant UTC
           - total des dépenses confirmées (sans limite de date)
 
+        La carte des cotisations du mois exclut les arriérés : un dépôt
+        enregistré ce mois dont la cotisation liée porte sur un autre
+        mois (``contribution_month/year`` != mois en cours) n'est pas
+        comptabilisé. Le solde de la caisse, lui, inclut ces dépôts.
+
         Calculs effectués côté SQL (SUM/COUNT) pour ne pas charger
         les transactions en mémoire. coalesce(..., 0) pour éviter NULL.
         """
         now = datetime.now(UTC)
         start, end = self._current_month_window(now)
 
-        deposit_stmt = select(
-            func.coalesce(func.sum(Transaction.amount), 0),
-            func.count(Transaction.id),
-        ).where(
-            Transaction.type == TransactionType.DEPOSIT,
-            Transaction.status == TransactionStatus.CONFIRMED,
-            Transaction.performed_at >= start,
-            Transaction.performed_at < end,
+        deposit_stmt = (
+            select(
+                func.coalesce(func.sum(Transaction.amount), 0),
+                func.count(Transaction.id),
+            )
+            .select_from(Transaction)
+            .outerjoin(Contribution, Contribution.transaction_id == Transaction.id)
+            .where(
+                Transaction.type == TransactionType.DEPOSIT,
+                Transaction.status == TransactionStatus.CONFIRMED,
+                Transaction.performed_at >= start,
+                Transaction.performed_at < end,
+                or_(
+                    Contribution.id.is_(None),
+                    and_(
+                        Contribution.contribution_month == now.month,
+                        Contribution.contribution_year == now.year,
+                    ),
+                ),
+            )
         )
         deposit_result = await self._db.execute(deposit_stmt)
         month_sum, month_count = deposit_result.one()
@@ -514,6 +538,352 @@ class TreasuryService:
             year=year,
             member_ids=eligible_member_ids,
             families=families,
+        )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # ARRIÉRÉS
+    # ─────────────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _month_index(year: int, month: int) -> int:
+        """Convertit (année, mois) en index monotone année*12 + (mois-1)."""
+        return year * 12 + (month - 1)
+
+    @staticmethod
+    def _member_start(member: Member) -> datetime | None:
+        """Date d'inscription du membre : ``joined_at`` si présent, sinon
+        ``created_at``. ``None`` si aucun des deux n'est posé (improbable
+        en pratique — safety net)."""
+        return member.joined_at or getattr(member, "created_at", None)
+
+    def _first_due_month(
+        self,
+        member: Member,
+        treasury_initialized_at: datetime,
+    ) -> tuple[int, int] | None:
+        """Premier mois dû pour ce membre.
+
+        Le mois de départ est le PLUS RÉCENT entre l'inscription du
+        membre et l'initialisation de la caisse : on ne demande pas
+        d'arriérés pour les mois antérieurs à l'une ou l'autre.
+        """
+        member_start = self._member_start(member)
+        if member_start is None:
+            return None
+        start = max(member_start, treasury_initialized_at)
+        return start.year, start.month
+
+    async def get_arrears(self) -> ArrearsListResponse:
+        """Liste les membres actifs ayant des mois non cotisés.
+
+        Un mois est « dû » quand il est strictement antérieur au mois
+        en cours, situé à partir du PLUS RÉCENT entre l'inscription du
+        membre et l'initialisation de la caisse, et sans cotisation
+        CONFIRMED.
+        """
+        now = datetime.now(UTC)
+        current_idx = self._month_index(now.year, now.month)
+
+        # Mode + montant fixe courants.
+        settings_result = await self._db.execute(select(AssociationSettings))
+        asso_settings = settings_result.scalar_one_or_none()
+        contribution_mode = asso_settings.contribution_mode if asso_settings else "free"
+        fixed_amount = (
+            float(asso_settings.fixed_amount)
+            if asso_settings and asso_settings.fixed_amount is not None
+            else None
+        )
+
+        # Sans caisse initialisée, aucun arriéré possible.
+        balance_result = await self._db.execute(select(TreasuryBalance))
+        balance = balance_result.scalar_one_or_none()
+        if balance is None or balance.initialized_at is None:
+            return ArrearsListResponse(
+                contribution_mode=contribution_mode,
+                fixed_amount=fixed_amount,
+                members=[],
+            )
+
+        # Tous les membres actifs.
+        members_result = await self._db.execute(
+            select(Member).where(Member.status == MemberStatus.ACTIVE).order_by(Member.full_name)
+        )
+        active_members = list(members_result.scalars().all())
+        if not active_members:
+            return ArrearsListResponse(
+                contribution_mode=contribution_mode,
+                fixed_amount=fixed_amount,
+                members=[],
+            )
+
+        # Index (member_id, month, year) → confirmée ? pour tous les
+        # membres actifs en une requête.
+        active_ids = [m.id for m in active_members]
+        confirmed_result = await self._db.execute(
+            select(
+                Contribution.member_id,
+                Contribution.contribution_month,
+                Contribution.contribution_year,
+            ).where(
+                Contribution.member_id.in_(active_ids),
+                Contribution.status == ContributionStatus.CONFIRMED,
+            )
+        )
+        confirmed_set: set[tuple[uuid.UUID, int, int]] = {
+            (mid, m, y) for mid, m, y in confirmed_result.all()
+        }
+
+        members_response: list[ArrearsMemberResponse] = []
+        for member in active_members:
+            first = self._first_due_month(member, balance.initialized_at)
+            if first is None:
+                continue
+            start_year, start_month = first
+            start_idx = self._month_index(start_year, start_month)
+            # Si la caisse a été initialisée (ou le membre inscrit) ce
+            # mois-ci ou plus tard, aucun arriéré n'est possible.
+            if start_idx >= current_idx:
+                continue
+            months_due: list[ArrearsMonth] = []
+            for idx in range(start_idx, current_idx):
+                y, m = divmod(idx, 12)
+                month_num = m + 1
+                if (member.id, month_num, y) in confirmed_set:
+                    continue
+                months_due.append(ArrearsMonth(month=month_num, year=y))
+            if months_due:
+                members_response.append(
+                    ArrearsMemberResponse(
+                        member_id=str(member.id),
+                        full_name=member.full_name,
+                        months_due=months_due,
+                    )
+                )
+
+        return ArrearsListResponse(
+            contribution_mode=contribution_mode,
+            fixed_amount=fixed_amount,
+            members=members_response,
+        )
+
+    async def record_arrears(
+        self,
+        data: ArrearsPaymentRequest,
+        treasurer: Member,
+    ) -> ArrearsPaymentResponse:
+        """Enregistre le paiement d'un ou plusieurs mois d'arriérés.
+
+        Règles clés :
+          - le membre doit être actif ;
+          - la caisse est verrouillée AVANT toute lecture de
+            cotisations (``FOR UPDATE`` via ``require_initialized_balance``) ;
+          - validation TOUT-ou-RIEN : si un mois n'est pas dû (futur,
+            antérieur au début éligible, déjà CONFIRMED) ou si un mois
+            est en doublon dans la requête, l'appel est refusé et rien
+            n'est écrit ;
+          - mode libre : chaque mois DOIT porter un montant positif ;
+          - mode fixe : le ``fixed_amount`` courant s'applique, les
+            montants envoyés par le client sont ignorés ;
+          - une transaction + une cotisation CONFIRMED par mois, avec
+            ``balance_after`` cumulatif, description
+            ``Arriéré <nom> — MM/YYYY`` et un audit log par règlement.
+        """
+        try:
+            member_uuid = uuid.UUID(data.member_id)
+        except ValueError as exc:
+            raise BusinessRuleError(f"member_id invalide : {data.member_id}") from exc
+
+        member_result = await self._db.execute(select(Member).where(Member.id == member_uuid))
+        member = member_result.scalar_one_or_none()
+        if not member:
+            raise NotFoundError("Membre", data.member_id)
+        if member.status != MemberStatus.ACTIVE:
+            raise BusinessRuleError(
+                f"{member.full_name} n'est pas actif : règlement d'arriérés refusé."
+            )
+
+        # Doublons dans la requête : refus immédiat, aucune écriture.
+        requested_keys = [(m.month, m.year) for m in data.months]
+        if len(requested_keys) != len(set(requested_keys)):
+            raise BusinessRuleError("La liste des mois contient des doublons.")
+
+        # Mode et montant fixe actuels. Les montants client sont ignorés
+        # en mode fixe ; en mode libre chaque mois DOIT avoir un montant.
+        settings_result = await self._db.execute(select(AssociationSettings))
+        asso_settings = settings_result.scalar_one_or_none()
+        if not asso_settings:
+            raise BusinessRuleError(
+                "Les paramètres de l'association ne sont pas configurés. "
+                "Contactez l'administrateur."
+            )
+        contribution_mode = asso_settings.contribution_mode
+        fixed_amount = (
+            float(asso_settings.fixed_amount) if asso_settings.fixed_amount is not None else None
+        )
+
+        if contribution_mode == "fixed":
+            if not fixed_amount or fixed_amount <= 0:
+                raise BusinessRuleError(
+                    "Le montant fixe n'est pas configuré. Contactez l'administrateur."
+                )
+            per_month_amounts = {(m.month, m.year): fixed_amount for m in data.months}
+        else:
+            per_month_amounts = {}
+            for m in data.months:
+                if m.amount is None:
+                    raise BusinessRuleError(
+                        f"Montant manquant pour {m.month:02d}/{m.year} en mode libre."
+                    )
+                per_month_amounts[(m.month, m.year)] = float(m.amount)
+
+        # Verrou + garde : caisse initialisée. PRIS AVANT toute lecture
+        # des cotisations, pour sérialiser les règlements concurrents.
+        balance = await require_initialized_balance(self._db)
+        assert balance.initialized_at is not None  # garanti par le garde
+
+        now = datetime.now(UTC)
+        current_idx = self._month_index(now.year, now.month)
+        first = self._first_due_month(member, balance.initialized_at)
+        if first is None:
+            raise BusinessRuleError(
+                f"Impossible de déterminer la date d'inscription de {member.full_name}."
+            )
+        start_year, start_month = first
+        start_idx = self._month_index(start_year, start_month)
+
+        # Validation « mois dû » : strictement < mois courant,
+        # >= premier mois éligible.
+        for month_num, year_num in requested_keys:
+            idx = self._month_index(year_num, month_num)
+            if idx >= current_idx:
+                raise BusinessRuleError(
+                    f"{month_num:02d}/{year_num} n'est pas un mois d'arriéré "
+                    "(pas strictement antérieur au mois en cours)."
+                )
+            if idx < start_idx:
+                raise BusinessRuleError(
+                    f"{month_num:02d}/{year_num} est antérieur au premier mois dû "
+                    f"({start_month:02d}/{start_year})."
+                )
+
+        # Charge les cotisations déjà présentes pour ces mois.
+        contribs_result = await self._db.execute(
+            select(Contribution).where(
+                Contribution.member_id == member_uuid,
+                # Filtre sur l'ensemble des (month, year) demandés via un
+                # tuple IN n'est pas uniformément supporté ; on filtre
+                # côté Python après chargement des mois demandés.
+            )
+        )
+        all_member_contribs = contribs_result.scalars().all()
+        contribs_by_key: dict[tuple[int, int], Contribution] = {
+            (c.contribution_month, c.contribution_year): c for c in all_member_contribs
+        }
+
+        # Validation « déjà confirmée » : refus TOTAL avant toute écriture.
+        for key in requested_keys:
+            existing = contribs_by_key.get(key)
+            if existing and existing.status == ContributionStatus.CONFIRMED:
+                month_num, year_num = key
+                raise ConflictError(
+                    f"{member.full_name} a déjà cotisé pour {month_num:02d}/{year_num}."
+                )
+
+        # À partir d'ici, plus de refus possible → on écrit.
+        # Ordre : du plus ancien au plus récent (balance_after naturel).
+        ordered_keys = sorted(requested_keys, key=lambda k: self._month_index(k[1], k[0]))
+
+        expected_amount: float | None = fixed_amount if contribution_mode == "fixed" else None
+        running_balance = float(balance.balance)
+        results: list[ArrearsMonthTransactionResponse] = []
+        total_amount = 0.0
+
+        for month_num, year_num in ordered_keys:
+            amount = per_month_amounts[(month_num, year_num)]
+            running_balance = round(running_balance + amount, 2)
+            total_amount = round(total_amount + amount, 2)
+
+            tx = Transaction(
+                type=TransactionType.DEPOSIT,
+                amount=amount,
+                balance_after=running_balance,
+                member_id=member_uuid,
+                performed_by=treasurer.id,
+                status=TransactionStatus.CONFIRMED,
+                description=f"Arriéré {member.full_name} — {month_num:02d}/{year_num}",
+                performed_at=now,
+            )
+            self._db.add(tx)
+            await self._db.flush()
+
+            existing = contribs_by_key.get((month_num, year_num))
+            if existing is not None:
+                existing.status = ContributionStatus.CONFIRMED
+                existing.transaction_id = tx.id
+                existing.amount = amount
+                existing.expected_amount = expected_amount
+                existing.contribution_mode = contribution_mode
+                existing.confirmed_at = now
+                existing.recorded_at = now
+                existing.recorded_by = treasurer.id
+                contribution = existing
+            else:
+                contribution = Contribution(
+                    member_id=member_uuid,
+                    transaction_id=tx.id,
+                    contribution_month=month_num,
+                    contribution_year=year_num,
+                    status=ContributionStatus.CONFIRMED,
+                    amount=amount,
+                    expected_amount=expected_amount,
+                    contribution_mode=contribution_mode,
+                    declared_at=now,
+                    confirmed_at=now,
+                    recorded_at=now,
+                    recorded_by=treasurer.id,
+                )
+                self._db.add(contribution)
+                await self._db.flush()
+
+            self._db.add(
+                AuditLog(
+                    member_id=treasurer.id,
+                    action=AuditAction.CONFIRM,
+                    entity_type="transaction",
+                    entity_id=tx.id,
+                    new_values={
+                        "kind": "arrears",
+                        "target_member_id": str(member_uuid),
+                        "contribution_id": str(contribution.id),
+                        "contribution_month": month_num,
+                        "contribution_year": year_num,
+                        "amount": amount,
+                        "balance_after": running_balance,
+                    },
+                )
+            )
+
+            results.append(
+                ArrearsMonthTransactionResponse(
+                    month=month_num,
+                    year=year_num,
+                    amount=amount,
+                    transaction_id=str(tx.id),
+                    contribution_id=str(contribution.id),
+                    balance_after=running_balance,
+                )
+            )
+
+        balance.balance = running_balance
+        await self._db.flush()
+
+        return ArrearsPaymentResponse(
+            member_id=str(member_uuid),
+            member_name=member.full_name,
+            contribution_mode=contribution_mode,
+            total_amount=total_amount,
+            balance_after=running_balance,
+            transactions=results,
         )
 
     async def get_transactions(
@@ -632,8 +1002,6 @@ class TreasuryService:
         month: int,
         year: int,
     ) -> None:
-        from app.infrastructure.database.models import AssociationSettings
-
         now = datetime.now(UTC)
 
         # Lit le mode de cotisation actuel depuis la BDD
