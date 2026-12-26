@@ -234,7 +234,7 @@ def test_log_client_ip_emits_expected_fields(monkeypatch, caplog) -> None:
         cf="203.0.113.10",
         host="10.0.0.1",
     )
-    with caplog.at_level(logging.INFO, logger=rl_module.__name__):
+    with caplog.at_level(logging.WARNING, logger=rl_module.__name__):
         get_client_ip(req)
 
     # On veut UN seul message et qu'il nomme les quatre valeurs. On
@@ -244,6 +244,9 @@ def test_log_client_ip_emits_expected_fields(monkeypatch, caplog) -> None:
     records = [r for r in caplog.records if r.name == rl_module.__name__]
     assert len(records) == 1
     rec = records[0]
+    # Le niveau doit rester ``WARNING`` : la config de logging filtre
+    # ``INFO``, donc une trace diagnostic en INFO serait invisible.
+    assert rec.levelno == logging.WARNING
     assert "x-forwarded-for" in rec.message
     assert "cf-connecting-ip" in rec.message
     assert "client.host" in rec.message
@@ -260,7 +263,7 @@ def test_log_client_ip_emits_expected_fields(monkeypatch, caplog) -> None:
 def test_log_client_ip_disabled_emits_nothing(monkeypatch, caplog) -> None:
     monkeypatch.setattr(settings, "log_client_ip", False)
     req = _make_request(xff="1.2.3.4", cf="5.6.7.8", host="9.9.9.9")
-    with caplog.at_level(logging.INFO, logger=rl_module.__name__):
+    with caplog.at_level(logging.WARNING, logger=rl_module.__name__):
         get_client_ip(req)
 
     assert all(r.name != rl_module.__name__ for r in caplog.records)
