@@ -180,6 +180,124 @@ class TreasurySummaryResponse(BaseModel):
     expenses_count: int
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# ARRIÉRÉS
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class ArrearsMonth(BaseModel):
+    """Un mois dû (strictement antérieur au mois en cours)."""
+
+    month: int
+    year: int
+
+
+class ArrearsMemberResponse(BaseModel):
+    """Un membre actif avec au moins un mois non cotisé."""
+
+    member_id: str
+    full_name: str
+    months_due: list[ArrearsMonth]
+
+
+class ArrearsListResponse(BaseModel):
+    """Réponse de ``GET /treasury/arrears``.
+
+    contribution_mode : ``free`` ou ``fixed`` — mode actuel.
+    fixed_amount      : montant fixe courant (null en mode libre).
+    members           : pour chaque membre actif ayant des arriérés,
+                        la liste de ses mois dus.
+    """
+
+    contribution_mode: str
+    fixed_amount: float | None
+    members: list[ArrearsMemberResponse]
+
+
+class ArrearsMonthPayment(BaseModel):
+    """Un mois à régler, avec le montant en mode libre (ignoré en fixe)."""
+
+    month: int
+    year: int
+    amount: float | None = None
+
+    @field_validator("month")
+    @classmethod
+    def month_in_range(cls, v: int) -> int:
+        if not 1 <= v <= 12:
+            raise ValueError("Le mois doit être compris entre 1 et 12")
+        return v
+
+    @field_validator("year")
+    @classmethod
+    def year_in_range(cls, v: int) -> int:
+        # Garde-fou large : on refuse les années clairement aberrantes.
+        if v < 2000 or v > 2100:
+            raise ValueError("L'année est hors de la plage attendue")
+        return v
+
+    @field_validator("amount")
+    @classmethod
+    def amount_valid(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
+        v = _require_finite(v, "Le montant")
+        if v <= 0:
+            raise ValueError("Le montant doit être supérieur à 0")
+        return v
+
+
+class ArrearsPaymentRequest(BaseModel):
+    """Corps de ``POST /treasury/arrears``.
+
+    member_id : UUID du membre actif qui règle ses arriérés.
+    months    : liste non vide des mois à régler ; en mode libre chaque
+                mois DOIT avoir un ``amount`` positif ; en mode fixe les
+                montants envoyés sont ignorés et le montant fixe courant
+                est appliqué partout.
+    """
+
+    member_id: str
+    months: list[ArrearsMonthPayment]
+
+    @field_validator("months")
+    @classmethod
+    def months_not_empty(cls, v: list[ArrearsMonthPayment]) -> list[ArrearsMonthPayment]:
+        if not v:
+            raise ValueError("La liste des mois ne peut pas être vide")
+        return v
+
+
+class ArrearsMonthTransactionResponse(BaseModel):
+    """Résultat détaillé d'un arriéré réglé pour un mois."""
+
+    month: int
+    year: int
+    amount: float
+    transaction_id: str
+    contribution_id: str
+    balance_after: float
+
+
+class ArrearsPaymentResponse(BaseModel):
+    """Réponse de ``POST /treasury/arrears``.
+
+    member_id, member_name    : membre réglé.
+    contribution_mode         : ``free`` ou ``fixed`` au moment du règlement.
+    total_amount              : somme des arriérés réglés.
+    balance_after             : solde de la caisse après la dernière écriture.
+    transactions              : liste ordonnée (du plus ancien au plus récent)
+                                des arriérés enregistrés.
+    """
+
+    member_id: str
+    member_name: str
+    contribution_mode: str
+    total_amount: float
+    balance_after: float
+    transactions: list[ArrearsMonthTransactionResponse]
+
+
 class TransactionResponse(BaseModel):
     """
     Représentation d'une transaction (dépôt, dépense ou ajustement).

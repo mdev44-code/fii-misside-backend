@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_current_member
 from app.domains.treasury.schemas import (
+    ArrearsPaymentRequest,
     ConfirmDepositRequest,
     ExpenseRequest,
     InitBalanceRequest,
@@ -153,6 +154,50 @@ async def record_expense(
         message=(
             f"Dépense de {data.amount:,.0f} FCFA enregistrée. "
             f"Nouveau solde : {transaction.balance_after:,.0f} FCFA"
+        ),
+    )
+
+
+@router.get("/arrears", dependencies=[Depends(require_treasurer)])
+async def get_arrears(
+    current_member=Depends(get_current_member),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Liste les membres actifs ayant au moins un mois non cotisé,
+    strictement antérieur au mois en cours, à partir du plus récent
+    entre l'inscription du membre et l'initialisation de la caisse.
+
+    Réservé au comptable et aux administrateurs (mêmes rôles que /deposit).
+    """
+    service = TreasuryService(db)
+    arrears = await service.get_arrears()
+    return success_response(data=arrears.model_dump())
+
+
+@router.post("/arrears", dependencies=[Depends(require_treasurer)])
+async def record_arrears(
+    data: ArrearsPaymentRequest,
+    current_member=Depends(get_current_member),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Enregistre le paiement d'un ou plusieurs mois d'arriérés pour un
+    membre actif. Verrou de caisse pris AVANT la lecture des cotisations.
+    Refus TOTAL (aucune écriture) si un mois n'est pas dû, est futur,
+    est antérieur au premier mois éligible, ou est en doublon.
+
+    Réservé au comptable et aux administrateurs.
+    """
+    service = TreasuryService(db)
+    result = await service.record_arrears(data=data, treasurer=current_member)
+
+    return success_response(
+        data=result.model_dump(),
+        message=(
+            f"Arriérés enregistrés : {result.total_amount:,.0f} FCFA sur "
+            f"{len(result.transactions)} mois. Nouveau solde : "
+            f"{result.balance_after:,.0f} FCFA"
         ),
     )
 
