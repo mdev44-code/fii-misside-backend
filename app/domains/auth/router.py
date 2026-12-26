@@ -54,7 +54,7 @@ async def validate_group_invite(
 ):
     service = AuthService(db)
     result = await service.validate_group_token(token)
-    return success_response(data=result)
+    return success_response(data=result.model_dump())
 
 
 # ─────────────────────────────────────────────────────────────────────────────

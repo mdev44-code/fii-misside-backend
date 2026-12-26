@@ -23,6 +23,7 @@ from app.domains.auth.schemas import (
     VerifyResetCodeRequest,
 )
 from app.domains.auth.sessions import absolute_ttl_seconds, session_store
+from app.domains.members.schemas import GroupInviteValidationResponse
 from app.infrastructure.cache.redis import (
     CacheKeys,
     cache_delete,
@@ -32,7 +33,7 @@ from app.infrastructure.cache.redis import (
     cache_set,
     cache_ttl,
 )
-from app.infrastructure.database.models import AuditLog, Member
+from app.infrastructure.database.models import AuditLog, GroupInvitation, Member
 from app.infrastructure.email.sender import send_password_reset_email
 from app.infrastructure.security.jwt import (
     create_access_token,
@@ -428,24 +429,40 @@ class AuthService:
         user_agent: str | None = None,
     ) -> TokenResponse:
         """
-        Crée un compte depuis un lien groupé (réutilisable).
-        Le token de groupe N'EST PAS supprimé après l'inscription.
+        Crée un compte depuis un lien d'invitation groupée.
+
+        Le lien vit en base (``group_invitations``) : on le verrouille au niveau
+        ligne (``SELECT ... FOR UPDATE``) le temps de vérifier et d'incrémenter
+        ``use_count`` pour qu'il ne puisse pas être épuisé deux fois en parallèle.
+
+        Un lien de groupe ne confère JAMAIS autre chose que ``Role.MEMBER`` :
+        la colonne ``default_role`` du lien est ignorée ici, par défense en
+        profondeur (la création du lien le refuse déjà, mais un lien historique
+        pourrait porter un autre rôle).
         """
-        cached_value = await cache_get(CacheKeys.group_invite_token(data.group_token))
-        if not cached_value:
+        result = await self._db.execute(
+            select(GroupInvitation)
+            .where(GroupInvitation.token == data.group_token)
+            .with_for_update()
+        )
+        invite = result.scalar_one_or_none()
+
+        if invite is None:
             raise InvalidTokenError("Ce lien d'invitation groupée est invalide ou a expiré.")
 
-        try:
-            token_data = json.loads(cached_value)
-        except (json.JSONDecodeError, TypeError):
-            raise InvalidTokenError("Token de groupe corrompu.")
+        now = datetime.now(UTC)
+        if not invite.is_active:
+            raise InvalidTokenError("Ce lien d'invitation a été désactivé par l'administrateur.")
+        if invite.expires_at < now:
+            raise InvalidTokenError(
+                "Ce lien d'invitation a expiré. Demandez un nouveau lien à l'administrateur."
+            )
+        if invite.max_uses is not None and invite.use_count >= invite.max_uses:
+            raise BusinessRuleError(
+                "Ce lien d'invitation a atteint son nombre maximum "
+                f"d'utilisations ({invite.max_uses})."
+            )
 
-        try:
-            role = Role(token_data.get("role", "member"))
-        except ValueError:
-            role = Role.MEMBER
-
-        # Unicité téléphone
         existing_phone = await self._db.execute(
             select(Member).where(Member.phone_number == data.phone_number)
         )
@@ -463,16 +480,16 @@ class AuthService:
             full_name=data.full_name,
             phone_number=data.phone_number,
             email=data.email,
-            role=role,
+            role=Role.MEMBER,
             status=MemberStatus.ACTIVE,
             password_hash=hash_password(data.password),
             invitation_token=None,
-            joined_at=datetime.now(UTC),
+            joined_at=now,
         )
         self._db.add(member)
+        invite.use_count += 1
         await self._db.flush()
 
-        # Token de groupe NON supprimé → réutilisable
         tokens = await self._create_tokens_for(member, user_agent=user_agent)
         await self._log(member.id, AuditAction.CREATE, "member", member.id)
 
@@ -482,39 +499,68 @@ class AuthService:
     # VALIDATION TOKEN DE GROUPE
     # ─────────────────────────────────────────────────────────────────────────
 
-    async def validate_group_token(self, token: str) -> dict:
-        """
-        Vérifie qu'un token de groupe est valide et retourne ses infos.
-        Appelé par GET /auth/group-invite/{token} avant l'affichage du formulaire.
-        """
-        cached_value = await cache_get(CacheKeys.group_invite_token(token))
-        if not cached_value:
-            return {
-                "is_valid": False,
-                "message": "Ce lien d'invitation est invalide ou a expiré.",
-                "default_role": None,
-                "label": None,
-                "expires_at": None,
-            }
+    async def validate_group_token(self, token: str) -> GroupInviteValidationResponse:
+        """Vérifie qu'un token de groupe est encore utilisable.
 
-        try:
-            token_data = json.loads(cached_value)
-        except (json.JSONDecodeError, TypeError):
-            return {
-                "is_valid": False,
-                "message": "Token corrompu.",
-                "default_role": None,
-                "label": None,
-                "expires_at": None,
-            }
+        Appelé par ``GET /auth/group-invite/{token}`` avant l'affichage du
+        formulaire d'inscription. Lit uniquement (pas de ``FOR UPDATE``) :
+        une réponse « valide » ne garantit pas la disponibilité au moment de
+        l'inscription, c'est la route POST qui tranche sous verrou.
 
-        return {
-            "is_valid": True,
-            "message": "Lien valide.",
-            "default_role": token_data.get("role", "member"),
-            "label": token_data.get("label"),
-            "expires_at": token_data.get("expires_at"),
-        }
+        ``default_role`` est systématiquement ``"member"`` : un lien de groupe
+        ne peut conférer que ce rôle, quelle que soit la valeur historique
+        stockée sur la ligne.
+        """
+        result = await self._db.execute(
+            select(GroupInvitation).where(GroupInvitation.token == token)
+        )
+        invite = result.scalar_one_or_none()
+
+        if invite is None:
+            return GroupInviteValidationResponse(
+                is_valid=False,
+                default_role=Role.MEMBER.value,
+                label=None,
+                expires_at="",
+                message="Ce lien d'invitation est invalide ou n'existe pas.",
+            )
+
+        if not invite.is_active:
+            return GroupInviteValidationResponse(
+                is_valid=False,
+                default_role=Role.MEMBER.value,
+                label=invite.label,
+                expires_at=invite.expires_at.isoformat(),
+                message="Ce lien d'invitation a été désactivé par l'administrateur.",
+            )
+
+        if invite.expires_at < datetime.now(UTC):
+            return GroupInviteValidationResponse(
+                is_valid=False,
+                default_role=Role.MEMBER.value,
+                label=invite.label,
+                expires_at=invite.expires_at.isoformat(),
+                message="Ce lien d'invitation a expiré. "
+                "Demandez un nouveau lien à l'administrateur.",
+            )
+
+        if invite.max_uses is not None and invite.use_count >= invite.max_uses:
+            return GroupInviteValidationResponse(
+                is_valid=False,
+                default_role=Role.MEMBER.value,
+                label=invite.label,
+                expires_at=invite.expires_at.isoformat(),
+                message="Ce lien d'invitation a atteint son nombre maximum "
+                f"d'utilisations ({invite.max_uses}).",
+            )
+
+        return GroupInviteValidationResponse(
+            is_valid=True,
+            default_role=Role.MEMBER.value,
+            label=invite.label,
+            expires_at=invite.expires_at.isoformat(),
+            message="Lien valide. Vous pouvez créer votre compte.",
+        )
 
     # ─────────────────────────────────────────────────────────────────────────
     # CHANGEMENT DE MOT DE PASSE
