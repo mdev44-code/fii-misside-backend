@@ -127,6 +127,39 @@ class BalanceResponse(BaseModel):
     initialized_by_name: str | None  # nom du comptable qui a initialisé
 
 
+class EligibleFamilyResponse(BaseModel):
+    """
+    Une famille dont au moins un membre actif n'a pas encore cotisé
+    ce mois.
+
+    id             : UUID de la famille
+    remaining_count: nombre de membres actifs de la famille qui n'ont
+                     pas encore de cotisation confirmée ce mois.
+    """
+
+    id: str
+    remaining_count: int
+
+
+class EligibleResponse(BaseModel):
+    """
+    Membres et familles éligibles à une cotisation ce mois.
+
+    Retourné par GET /treasury/eligible.
+
+    month, year      : mois courant déterminé par le serveur (UTC)
+    member_ids       : ids des membres actifs n'ayant PAS encore de
+                       cotisation confirmée pour ce mois
+    families         : pour chaque famille, son id et le nombre de ses
+                       membres actifs restants (non encore confirmés)
+    """
+
+    month: int
+    year: int
+    member_ids: list[str]
+    families: list[EligibleFamilyResponse]
+
+
 class TreasurySummaryResponse(BaseModel):
     """
     Résumé agrégé de la caisse.

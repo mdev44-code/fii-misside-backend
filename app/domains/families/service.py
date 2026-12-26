@@ -180,21 +180,27 @@ class FamilyService:
         treasurer: Member,
     ) -> FamilyContributionResponse:
         """
-        Enregistre une cotisation pour tous les membres actifs d'une famille.
+        Enregistre une cotisation pour une famille, répartie uniquement
+        entre les membres actifs qui n'ont PAS encore cotisé ce mois.
+
+        Mois et année : déterminés par le serveur ; tout ``contribution_month``
+        ou ``contribution_year`` envoyé par le client est ignoré.
 
         Algorithme :
           1. Charge la famille et ses membres actifs
-          2. Divise total_amount par le nombre de membres actifs
-          3. Pour chaque membre : crée Transaction + Contribution
-          4. Met à jour la caisse (un seul total_amount ajouté)
-          5. Envoie une notification broadcast spécifique famille
-
-        La division est entière (floor) et l'éventuel reste est ignoré
-        pour rester simple (équitable au centime près selon les settings).
+          2. Écarte les membres déjà confirmés pour le mois en cours ;
+             si tous ont cotisé → 409
+          3. Répartit ``total_amount`` entre les membres éligibles ; le
+             reste (centimes) est ajouté aux premières transactions pour
+             que la somme des transactions soit exactement égale au total
+          4. Pour chaque membre éligible : crée Transaction + Contribution
+          5. Met à jour la caisse (un seul total_amount ajouté)
+          6. Envoie une notification broadcast spécifique famille
         """
         now = datetime.now(UTC)
-        month = data.contribution_month or now.month
-        year = data.contribution_year or now.year
+        # Mois/année serveur — on IGNORE ce que le client a envoyé.
+        month = now.month
+        year = now.year
 
         # ── 1. Charge la famille + membres actifs ───────────────────────────
         family = await self._get_family_or_404(data.family_id)
@@ -219,10 +225,59 @@ class FamilyService:
                 f"Ajoutez des membres actifs avant d'enregistrer une cotisation."
             )
 
-        member_count = len(active_members)
-        amount_per_member = round(data.total_amount / member_count, 2)
+        # ── 2. Verrou + garde : la caisse DOIT être initialisée ────────────
+        # Pris AVANT la lecture des cotisations du mois : deux
+        # cotisations familiales concurrentes pour la même famille sont
+        # ainsi sérialisées — chaque appelant lit un état cohérent.
+        treasury = await require_initialized_balance(self._db)
 
-        # ── 2. Charge les paramètres de l'association ───────────────────────
+        # ── 3. Charge les contributions du mois pour cette famille ─────────
+        # Lu APRÈS le verrou pour éviter toute course entre check et write.
+        active_ids = [m.id for m in active_members]
+        contribs_result = await self._db.execute(
+            select(Contribution).where(
+                Contribution.member_id.in_(active_ids),
+                Contribution.contribution_month == month,
+                Contribution.contribution_year == year,
+            )
+        )
+        contribs_by_member = {c.member_id: c for c in contribs_result.scalars().all()}
+
+        eligible_members: list[Member] = []
+        skipped_results: list[dict] = []
+        for member in active_members:
+            existing = contribs_by_member.get(member.id)
+            if existing and existing.status == ContributionStatus.CONFIRMED:
+                skipped_results.append(
+                    {
+                        "member_id": str(member.id),
+                        "member_name": member.full_name,
+                        "amount": float(existing.amount) if existing.amount else 0.0,
+                        "status": "already_confirmed",
+                        "note": "Déjà confirmée ce mois",
+                    }
+                )
+            else:
+                eligible_members.append(member)
+
+        # Refus APRÈS le verrou mais AVANT toute écriture : le rollback
+        # de ``get_db`` relâchera le verrou sans effet de bord.
+        if not eligible_members:
+            raise ConflictError(
+                f"Tous les membres actifs de la famille '{family.name}' "
+                f"ont déjà cotisé pour {month:02d}/{year}."
+            )
+
+        eligible_count = len(eligible_members)
+
+        # ── 4. Répartition exacte (en centimes) pour que la somme des
+        # transactions soit strictement égale à ``total_amount``.
+        total_cents = round(data.total_amount * 100)
+        base_cents, remainder = divmod(total_cents, eligible_count)
+        per_member_cents = [base_cents + (1 if i < remainder else 0) for i in range(eligible_count)]
+        per_member_amounts = [c / 100.0 for c in per_member_cents]
+
+        # ── 5. Charge les paramètres de l'association ───────────────────────
         settings_result = await self._db.execute(select(AssociationSettings))
         settings = settings_result.scalar_one_or_none()
         if not settings:
@@ -236,44 +291,16 @@ class FamilyService:
         if contribution_mode == "fixed" and settings.fixed_amount:
             expected_amount = float(settings.fixed_amount)
 
-        # ── 3. Verrou + garde : la caisse DOIT être initialisée ────────────
-        treasury = await require_initialized_balance(self._db)
-        current_balance = float(treasury.balance)
-        new_balance = current_balance + data.total_amount
+        running_balance = float(treasury.balance)
 
-        # ── 4. Crée une Contribution par membre ────────────────────────────
-        contribution_results = []
+        # ── 6. Crée une Transaction + Contribution par membre éligible ─────
+        contribution_results: list[dict] = []
+        for member, amount in zip(eligible_members, per_member_amounts, strict=True):
+            running_balance += amount
 
-        for member in active_members:
-            # Vérifie si déjà cotisé ce mois (ne pas dupliquer)
-            existing_result = await self._db.execute(
-                select(Contribution).where(
-                    Contribution.member_id == member.id,
-                    Contribution.contribution_month == month,
-                    Contribution.contribution_year == year,
-                )
-            )
-            existing = existing_result.scalar_one_or_none()
-
-            if existing and existing.status == ContributionStatus.CONFIRMED:
-                # Membre déjà cotisé ce mois → on le note mais on ne crée pas
-                contribution_results.append(
-                    {
-                        "member_id": str(member.id),
-                        "member_name": member.full_name,
-                        "amount": (
-                            float(existing.amount) if existing.amount else amount_per_member
-                        ),
-                        "status": "already_confirmed",
-                        "note": "Déjà confirmée ce mois",
-                    }
-                )
-                continue
-
-            # Crée la transaction individuelle
             tx = Transaction(
-                amount=amount_per_member,
-                balance_after=new_balance,  # sera recalculé ci-dessous
+                amount=amount,
+                balance_after=running_balance,
                 member_id=member.id,
                 performed_by=treasurer.id,
                 status="confirmed",
@@ -287,38 +314,54 @@ class FamilyService:
             self._db.add(tx)
             await self._db.flush()
 
-            # Crée la cotisation
-            contribution = Contribution(
-                member_id=member.id,
-                transaction_id=tx.id,
-                contribution_month=month,
-                contribution_year=year,
-                status="confirmed",
-                amount=amount_per_member,
-                expected_amount=expected_amount,
-                contribution_mode=contribution_mode,
-                declared_at=now,
-                confirmed_at=now,
-                recorded_at=now,
-                recorded_by=treasurer.id,
-            )
-            self._db.add(contribution)
-            await self._db.flush()
+            existing = contribs_by_member.get(member.id)
+            if existing is not None:
+                existing.status = ContributionStatus.CONFIRMED
+                existing.transaction_id = tx.id
+                existing.amount = amount
+                existing.expected_amount = expected_amount
+                existing.contribution_mode = contribution_mode
+                existing.confirmed_at = now
+                existing.recorded_at = now
+                existing.recorded_by = treasurer.id
+            else:
+                contribution = Contribution(
+                    member_id=member.id,
+                    transaction_id=tx.id,
+                    contribution_month=month,
+                    contribution_year=year,
+                    status=ContributionStatus.CONFIRMED,
+                    amount=amount,
+                    expected_amount=expected_amount,
+                    contribution_mode=contribution_mode,
+                    declared_at=now,
+                    confirmed_at=now,
+                    recorded_at=now,
+                    recorded_by=treasurer.id,
+                )
+                self._db.add(contribution)
+                await self._db.flush()
 
             contribution_results.append(
                 {
                     "member_id": str(member.id),
                     "member_name": member.full_name,
-                    "amount": amount_per_member,
+                    "amount": amount,
                     "status": "confirmed",
                     "note": None,
                 }
             )
 
-        # ── 5. Met à jour le solde de la caisse (une seule fois) ───────────
-        treasury.balance = new_balance
+        contribution_results.extend(skipped_results)
 
-        # ── 6. Notification broadcast spécifique famille ───────────────────
+        # ── 7. Met à jour le solde de la caisse (une seule fois) ───────────
+        treasury.balance = running_balance
+
+        # Montant moyen à afficher (purement indicatif ; la somme exacte
+        # est déjà dans ``contributions[].amount``).
+        amount_per_member = round(data.total_amount / eligible_count, 2)
+
+        # ── 8. Notification broadcast spécifique famille ───────────────────
         notification_service = NotificationService(self._db)
         await notification_service.send_family_contribution_broadcast(
             family_name=family.name,
@@ -331,14 +374,14 @@ class FamilyService:
             family_name=family.name,
             total_amount=data.total_amount,
             amount_per_member=amount_per_member,
-            member_count=member_count,
+            member_count=eligible_count,
             contribution_month=month,
             contribution_year=year,
             contributions=contribution_results,
             message=(
                 f"Cotisation de la famille '{family.name}' enregistrée : "
-                f"{data.total_amount:,.0f} FCFA répartis entre {member_count} membre(s) "
-                f"({amount_per_member:,.0f} FCFA chacun) pour {month:02d}/{year}."
+                f"{data.total_amount:,.0f} FCFA répartis entre {eligible_count} membre(s) "
+                f"(≈ {amount_per_member:,.0f} FCFA chacun) pour {month:02d}/{year}."
             ),
         )
 

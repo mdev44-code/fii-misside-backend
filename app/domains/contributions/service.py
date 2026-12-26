@@ -320,9 +320,11 @@ class ContributionService:
     ) -> ContributionResponse:
         now = datetime.now(UTC)
 
-        # Mois et année : courants par défaut, ou saisis par le comptable
-        month = data.contribution_month or now.month
-        year = data.contribution_year or now.year
+        # Mois et année : TOUJOURS déterminés par le serveur. Tout
+        # ``contribution_month``/``contribution_year`` envoyé par le
+        # client est ignoré — la cotisation porte sur le mois en cours.
+        month = now.month
+        year = now.year
 
         # ── 1. Charge le membre ─────────────────────────────────────────────
         member_result = await self._db.execute(select(Member).where(Member.id == data.member_id))
@@ -357,7 +359,13 @@ class ContributionService:
             amount = float(settings.fixed_amount)
             expected_amount = float(settings.fixed_amount)
 
-        # ── 4. Vérifie l'unicité (un seul cotisation par membre/mois/année) ─
+        # ── 4. Verrou + garde : la caisse DOIT être initialisée ────────────
+        # On prend le verrou ``FOR UPDATE`` AVANT de lire la cotisation
+        # du mois : deux comptables qui enregistrent le même membre en
+        # même temps sont ainsi sérialisés.
+        treasury = await require_initialized_balance(self._db)
+
+        # ── 5. Cherche une cotisation existante pour ce membre et ce mois ──
         existing_result = await self._db.execute(
             select(Contribution).where(
                 Contribution.member_id == data.member_id,
@@ -366,14 +374,15 @@ class ContributionService:
             )
         )
         existing = existing_result.scalar_one_or_none()
-        if existing:
-            raise ConflictError(
-                f"{target_member.full_name} a déjà une cotisation enregistrée "
-                f"pour {month:02d}/{year}"
-            )
 
-        # ── 5. Verrou + garde : la caisse DOIT être initialisée ────────────
-        treasury = await require_initialized_balance(self._db)
+        # Déjà confirmée → 409 (une seule cotisation confirmée par mois).
+        # Déclarée / pending → on la confirme au lieu de refuser.
+        # Le refus est émis APRÈS avoir pris le verrou mais AVANT toute
+        # mutation : aucun ``add``/``flush`` n'a eu lieu, et le rollback
+        # effectué par ``get_db`` relâche le verrou sans effet de bord.
+        if existing and existing.status == ContributionStatus.CONFIRMED:
+            raise ConflictError(f"{target_member.full_name} a déjà cotisé pour {month:02d}/{year}.")
+
         new_balance = float(treasury.balance) + amount
 
         # ── 6. Crée la transaction ──────────────────────────────────────────
@@ -390,22 +399,33 @@ class ContributionService:
         self._db.add(transaction)
         await self._db.flush()  # Génère transaction.id
 
-        # ── 7. Crée la cotisation ───────────────────────────────────────────
-        contribution = Contribution(
-            member_id=target_member.id,
-            transaction_id=transaction.id,
-            contribution_month=month,
-            contribution_year=year,
-            status="confirmed",
-            amount=amount,
-            expected_amount=expected_amount,
-            contribution_mode=contribution_mode,
-            declared_at=now,  # Déclaré et confirmé en même temps
-            confirmed_at=now,  # Immédiatement confirmé
-            recorded_at=now,  # Horodatage exact d'enregistrement
-            recorded_by=treasurer.id,
-        )
-        self._db.add(contribution)
+        # ── 7. Confirme ou crée la cotisation ───────────────────────────────
+        if existing is not None:
+            existing.status = ContributionStatus.CONFIRMED
+            existing.transaction_id = transaction.id
+            existing.amount = amount
+            existing.expected_amount = expected_amount
+            existing.contribution_mode = contribution_mode
+            existing.confirmed_at = now
+            existing.recorded_at = now
+            existing.recorded_by = treasurer.id
+            contribution = existing
+        else:
+            contribution = Contribution(
+                member_id=target_member.id,
+                transaction_id=transaction.id,
+                contribution_month=month,
+                contribution_year=year,
+                status=ContributionStatus.CONFIRMED,
+                amount=amount,
+                expected_amount=expected_amount,
+                contribution_mode=contribution_mode,
+                declared_at=now,  # Déclaré et confirmé en même temps
+                confirmed_at=now,  # Immédiatement confirmé
+                recorded_at=now,  # Horodatage exact d'enregistrement
+                recorded_by=treasurer.id,
+            )
+            self._db.add(contribution)
 
         # ── 8. Met à jour le solde de la caisse ─────────────────────────────
         treasury.balance = new_balance

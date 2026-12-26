@@ -89,6 +89,23 @@ async def initialize_balance(
     )
 
 
+@router.get("/eligible", dependencies=[Depends(require_treasurer)])
+async def get_eligible(
+    current_member=Depends(get_current_member),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Liste les membres actifs qui n'ont pas encore cotisé ce mois,
+    et pour chaque famille son id et son nombre de membres restants.
+
+    Réservé au comptable et aux administrateurs (mêmes rôles que /deposit).
+    """
+    service = TreasuryService(db)
+    eligible = await service.get_eligible()
+
+    return success_response(data=eligible.model_dump())
+
+
 @router.post("/deposit", dependencies=[Depends(require_treasurer)])
 async def confirm_deposit(
     data: ConfirmDepositRequest,

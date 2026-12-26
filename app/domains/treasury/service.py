@@ -8,6 +8,8 @@ from app.domains.notifications.service import NotificationService
 from app.domains.treasury.schemas import (
     BalanceResponse,
     ConfirmDepositRequest,
+    EligibleFamilyResponse,
+    EligibleResponse,
     ExpenseRequest,
     TransactionResponse,
     TreasurySummaryResponse,
@@ -15,6 +17,8 @@ from app.domains.treasury.schemas import (
 from app.infrastructure.database.models import (
     AuditLog,
     Contribution,
+    Family,
+    FamilyMember,
     Member,
     Project,
     Transaction,
@@ -23,6 +27,7 @@ from app.infrastructure.database.models import (
 from app.shared.enums import (
     AuditAction,
     ContributionStatus,
+    MemberStatus,
     ProjectStatus,
     TransactionStatus,
     TransactionType,
@@ -181,8 +186,61 @@ class TreasuryService:
         if not member:
             raise NotFoundError("Membre", data.member_id)
 
-        # 2. Verrou + garde : la caisse DOIT être initialisée.
+        # 2. Mois et année : déterminés par le serveur — la cotisation
+        # porte TOUJOURS sur le mois courant.
+        now = datetime.now(UTC)
+        month, year = now.month, now.year
+
+        # Si un contribution_id est fourni, on valide son format maintenant
+        # (avant toute I/O) pour signaler les erreurs client au plus tôt.
+        contrib_uuid: uuid.UUID | None = None
+        if data.contribution_id:
+            try:
+                contrib_uuid = uuid.UUID(data.contribution_id)
+            except ValueError as exc:
+                raise BusinessRuleError(
+                    f"contribution_id invalide : {data.contribution_id}"
+                ) from exc
+
+        # 3. Verrou + garde : la caisse DOIT être initialisée. On prend
+        # le verrou ``FOR UPDATE`` AVANT de lire les cotisations du mois
+        # afin de sérialiser les requêtes concurrentes : deux comptables
+        # qui confirment en même temps un dépôt pour le même membre ne
+        # peuvent plus se faufiler entre le check et l'écriture.
         balance = await require_initialized_balance(self._db)
+
+        # 4. Charge la cotisation du mois APRÈS le verrou.
+        existing_contrib: Contribution | None = None
+        if contrib_uuid is not None:
+            contrib_result = await self._db.execute(
+                select(Contribution).where(Contribution.id == contrib_uuid)
+            )
+            existing_contrib = contrib_result.scalar_one_or_none()
+            if not existing_contrib:
+                raise NotFoundError("Cotisation", data.contribution_id)
+            if existing_contrib.member_id != uuid.UUID(data.member_id):
+                raise BusinessRuleError("La cotisation ne correspond pas à ce membre.")
+            if (
+                existing_contrib.contribution_month != month
+                or existing_contrib.contribution_year != year
+            ):
+                raise BusinessRuleError("La cotisation ne correspond pas au mois en cours.")
+        else:
+            existing_result = await self._db.execute(
+                select(Contribution).where(
+                    Contribution.member_id == uuid.UUID(data.member_id),
+                    Contribution.contribution_month == month,
+                    Contribution.contribution_year == year,
+                )
+            )
+            existing_contrib = existing_result.scalar_one_or_none()
+
+        # 5. Une seule cotisation confirmée par membre et par mois :
+        # le refus laisse la base intacte (aucun ``add``/``flush`` n'a eu
+        # lieu entre le verrou et ce point ; le rollback relâche le verrou).
+        if existing_contrib and existing_contrib.status == ContributionStatus.CONFIRMED:
+            raise ConflictError(f"{member.full_name} a déjà cotisé pour {month:02d}/{year}.")
+
         current_balance = float(balance.balance)
         new_balance = current_balance + data.amount
 
@@ -210,7 +268,9 @@ class TreasuryService:
             member_id=data.member_id,
             transaction_id=tx.id,
             amount=data.amount,
-            contribution_id=data.contribution_id,
+            existing=existing_contrib,
+            month=month,
+            year=year,
         )
 
         notification_service = NotificationService(self._db)
@@ -395,6 +455,67 @@ class TreasuryService:
             expenses_count=int(total_count or 0),
         )
 
+    async def get_eligible(self) -> EligibleResponse:
+        """
+        Retourne les membres actifs et les familles qui n'ont pas encore
+        de cotisation confirmée pour le mois en cours (UTC serveur).
+
+        - ``member_ids`` : ids des membres actifs sans cotisation
+          confirmée ce mois.
+        - ``families`` : pour chaque famille qui a au moins un membre
+          actif encore éligible, son id et le nombre de ses membres
+          actifs restants (non encore confirmés).
+        """
+        now = datetime.now(UTC)
+        month, year = now.month, now.year
+
+        # IDs des membres qui ont déjà cotisé ce mois (status confirmed).
+        confirmed_ids_subquery = (
+            select(Contribution.member_id)
+            .where(
+                Contribution.contribution_month == month,
+                Contribution.contribution_year == year,
+                Contribution.status == ContributionStatus.CONFIRMED,
+            )
+            .scalar_subquery()
+        )
+
+        # Membres actifs non confirmés ce mois.
+        eligible_result = await self._db.execute(
+            select(Member.id).where(
+                Member.status == MemberStatus.ACTIVE,
+                Member.id.not_in(confirmed_ids_subquery),
+            )
+        )
+        eligible_member_ids = [str(mid) for mid in eligible_result.scalars().all()]
+        eligible_member_ids_set = set(eligible_member_ids)
+
+        # Familles + leurs membres actifs.
+        families_result = await self._db.execute(
+            select(Family.id, FamilyMember.member_id, Member.status)
+            .join(FamilyMember, FamilyMember.family_id == Family.id)
+            .join(Member, Member.id == FamilyMember.member_id)
+            .where(Member.status == MemberStatus.ACTIVE)
+        )
+
+        remaining_by_family: dict[str, int] = {}
+        for family_id, member_id, _status in families_result.all():
+            fid = str(family_id)
+            if str(member_id) in eligible_member_ids_set:
+                remaining_by_family[fid] = remaining_by_family.get(fid, 0) + 1
+
+        families = [
+            EligibleFamilyResponse(id=fid, remaining_count=count)
+            for fid, count in remaining_by_family.items()
+        ]
+
+        return EligibleResponse(
+            month=month,
+            year=year,
+            member_ids=eligible_member_ids,
+            families=families,
+        )
+
     async def get_transactions(
         self,
         limit: int = 50,
@@ -507,7 +628,9 @@ class TreasuryService:
         member_id: str,
         transaction_id: uuid.UUID,
         amount: float,
-        contribution_id: str | None,
+        existing: Contribution | None,
+        month: int,
+        year: int,
     ) -> None:
         from app.infrastructure.database.models import AssociationSettings
 
@@ -525,49 +648,24 @@ class TreasuryService:
             if contribution_mode == "fixed" and asso_settings.fixed_amount:
                 expected_amount = float(asso_settings.fixed_amount)
 
-        # Cas 1 : contribution_id explicitement fourni
-        if contribution_id:
-            result = await self._db.execute(
-                select(Contribution).where(Contribution.id == uuid.UUID(contribution_id))
-            )
-            contribution = result.scalar_one_or_none()
-            if contribution:
-                contribution.status = ContributionStatus.CONFIRMED
-                contribution.transaction_id = transaction_id
-                contribution.amount = amount
-                contribution.expected_amount = expected_amount
-                contribution.contribution_mode = contribution_mode
-                contribution.confirmed_at = now
-                return
+        if existing is not None:
+            existing.status = ContributionStatus.CONFIRMED
+            existing.transaction_id = transaction_id
+            existing.amount = amount
+            existing.expected_amount = expected_amount
+            existing.contribution_mode = contribution_mode
+            existing.confirmed_at = now
+            return
 
-        # Cas 2 : cherche une contribution DECLARED ce mois-ci
-        result = await self._db.execute(
-            select(Contribution).where(
-                Contribution.member_id == uuid.UUID(member_id),
-                Contribution.contribution_month == now.month,
-                Contribution.contribution_year == now.year,
-            )
+        new_contribution = Contribution(
+            member_id=uuid.UUID(member_id),
+            transaction_id=transaction_id,
+            contribution_month=month,
+            contribution_year=year,
+            status=ContributionStatus.CONFIRMED,
+            amount=amount,
+            expected_amount=expected_amount,
+            contribution_mode=contribution_mode,
+            confirmed_at=now,
         )
-        contribution = result.scalar_one_or_none()
-
-        if contribution:
-            contribution.status = ContributionStatus.CONFIRMED
-            contribution.transaction_id = transaction_id
-            contribution.amount = amount
-            contribution.expected_amount = expected_amount
-            contribution.contribution_mode = contribution_mode
-            contribution.confirmed_at = now
-        else:
-            # Cas 3 : crée directement une contribution confirmée
-            new_contribution = Contribution(
-                member_id=uuid.UUID(member_id),
-                transaction_id=transaction_id,
-                contribution_month=now.month,
-                contribution_year=now.year,
-                status=ContributionStatus.CONFIRMED,
-                amount=amount,
-                expected_amount=expected_amount,
-                contribution_mode=contribution_mode,
-                confirmed_at=now,
-            )
-            self._db.add(new_contribution)
+        self._db.add(new_contribution)

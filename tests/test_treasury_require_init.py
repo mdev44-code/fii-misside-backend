@@ -243,9 +243,14 @@ async def test_guard_returns_row_when_initialized() -> None:
 
 
 async def test_confirm_deposit_refused_before_init() -> None:
-    """Dépôt refusé → ConflictError 409 et aucune écriture dans la session."""
+    """Dépôt refusé → ConflictError 409 et aucune écriture dans la session.
+
+    Nouvel ordre : Member → verrou (FOR UPDATE) balance → cotisation.
+    Ici la balance est absente, la garde refuse avant toute lecture
+    de cotisation.
+    """
     member = _member()
-    db = _QueueSession(scalars=[member, None])  # Member trouvé, balance absente
+    db = _QueueSession(scalars=[member, None])
     svc = TreasuryService(db)
 
     with pytest.raises(ConflictError) as excinfo:
@@ -267,9 +272,10 @@ async def test_confirm_deposit_accepted_after_init(monkeypatch) -> None:
     member = _member()
     balance = _initialized_balance(amount=10_000.0)
 
-    # Scalars : Member (étape 1) → TreasuryBalance (garde) → AssociationSettings
-    # (dans _confirm_contribution) → Contribution existante (None)
-    db = _QueueSession(scalars=[member, balance, _settings(), None])
+    # Scalars : Member → TreasuryBalance (verrou pris AVANT la lecture
+    # des cotisations) → Contribution existante (None) → AssociationSettings
+    # (dans _confirm_contribution).
+    db = _QueueSession(scalars=[member, balance, None, _settings()])
     svc = TreasuryService(db)
 
     # Le broadcast lit d'autres tables ; on le neutralise pour cibler la garde.
@@ -349,11 +355,12 @@ async def test_record_expense_accepted_after_init(monkeypatch) -> None:
 
 
 async def test_add_contribution_by_treasurer_refused_before_init() -> None:
-    """La création d'une cotisation par le comptable est refusée avant init."""
+    """La création d'une cotisation par le comptable est refusée avant init.
+
+    Nouvel ordre : Member → AssociationSettings → verrou balance → cotisation.
+    """
     member = _member()
-    # Scalars : Member → AssociationSettings → Contribution existante (None)
-    # → TreasuryBalance (la garde — ici absente).
-    db = _QueueSession(scalars=[member, _settings(mode="free"), None, None])
+    db = _QueueSession(scalars=[member, _settings(mode="free"), None])
     svc = ContributionService(db)
 
     with pytest.raises(ConflictError) as excinfo:
@@ -374,7 +381,8 @@ async def test_add_contribution_by_treasurer_refused_before_init() -> None:
 async def test_add_contribution_by_treasurer_accepted_after_init() -> None:
     member = _member()
     balance = _initialized_balance(amount=10_000.0)
-    db = _QueueSession(scalars=[member, _settings(mode="free"), None, balance])
+    # Member → settings → balance (verrou) → contribution existante (None).
+    db = _QueueSession(scalars=[member, _settings(mode="free"), balance, None])
     svc = ContributionService(db)
 
     response = await svc.add_contribution_by_treasurer(
@@ -401,17 +409,20 @@ async def test_add_contribution_by_treasurer_accepted_after_init() -> None:
 
 
 async def test_add_family_contribution_refused_before_init() -> None:
-    """La cotisation familiale est refusée tant que la caisse est vide."""
+    """La cotisation familiale est refusée tant que la caisse est vide.
+
+    Nouvel ordre : Family → FamilyMember list → verrou balance → …
+    Ici la balance est absente, la garde refuse avant toute lecture
+    des cotisations du mois.
+    """
     family = _family()
     m1 = _member(name="Fatou", phone="+221770000010")
     m2 = _member(name="Moussa", phone="+221770000011")
     fm1 = _family_member(family.id, m1)
     fm2 = _family_member(family.id, m2)
 
-    # `_get_family_or_404` → Family ; FamilyMember list (via scalars().all) ;
-    # AssociationSettings → settings ; TreasuryBalance → None (refus garde).
     db = _QueueSession(
-        scalars=[family, _settings(mode="free"), None],
+        scalars=[family, None],
         scalars_all=[[fm1, fm2]],
     )
     svc = FamilyService(db)
@@ -440,12 +451,13 @@ async def test_add_family_contribution_accepted_after_init(monkeypatch) -> None:
     fm2 = _family_member(family.id, m2)
     balance = _initialized_balance(amount=100_000.0)
 
-    # scalars : Family → AssociationSettings → TreasuryBalance (garde) →
-    # Contribution existante m1 (None) → Contribution existante m2 (None)
-    # scalars_all : la liste des FamilyMember (un seul .scalars().all())
+    # scalars : Family → TreasuryBalance (verrou pris AVANT la lecture
+    # des cotisations) → AssociationSettings.
+    # scalars_all : la liste des FamilyMember, puis la liste vide des
+    # cotisations du mois pour ces membres.
     db = _QueueSession(
-        scalars=[family, _settings(mode="free"), balance, None, None],
-        scalars_all=[[fm1, fm2]],
+        scalars=[family, balance, _settings(mode="free")],
+        scalars_all=[[fm1, fm2], []],
     )
     svc = FamilyService(db)
 
