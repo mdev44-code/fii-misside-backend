@@ -38,10 +38,13 @@ qui couperait le login sur un XFF cassé).
 
 Journalisation diagnostic
 ─────────────────────────
-``LOG_CLIENT_IP=true`` déclenche, à chaque appel, un ``logger.info``
+``LOG_CLIENT_IP=true`` déclenche, à chaque appel, un ``logger.warning``
 contenant uniquement ``X-Forwarded-For``, ``CF-Connecting-IP``,
-``client.host`` et l'IP finalement retenue. À activer pour diagnostiquer
-une topologie de proxy ; à laisser désactivé en régime courant (bruit).
+``client.host`` et l'IP finalement retenue. On utilise ``warning`` et
+non ``info`` parce que la configuration de logging en vigueur filtre
+``INFO`` : un niveau diagnostic doit rester visible quand on l'active.
+À activer pour diagnostiquer une topologie de proxy ; à laisser
+désactivé en régime courant (bruit).
 """
 
 from __future__ import annotations
@@ -157,8 +160,10 @@ def get_client_ip(request: Request) -> str | None:
 
     if settings.log_client_ip:
         # On s'en tient strictement aux quatre valeurs demandées : rien
-        # qui identifierait le membre, la route ou le payload.
-        logger.info(
+        # qui identifierait le membre, la route ou le payload. Niveau
+        # ``warning`` (et non ``info``) pour que la trace reste visible
+        # avec la configuration de logging actuelle, qui filtre INFO.
+        logger.warning(
             "client_ip resolve: x-forwarded-for=%r cf-connecting-ip=%r client.host=%r resolved=%r",
             xff,
             cf_ip,
