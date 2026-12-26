@@ -58,6 +58,11 @@ _PWD_RESET_CODE_TTL = 5 * 60  # code OTP valable 5 minutes
 _PWD_RESET_TOKEN_TTL = 10 * 60  # reset_token valable 10 minutes
 _PWD_RESET_COOLDOWN = 60  # anti-spam : délai entre deux demandes (s)
 _MAX_CODE_ATTEMPTS = 5  # tentatives max avant blocage
+# Plafond quotidien d'OTP par email : empêche un attaquant de saturer la
+# boîte d'un membre ou d'épuiser notre quota SMTP. Répondre génériquement
+# (anti-énumération) : on ne dit JAMAIS que la limite a été atteinte.
+_PWD_RESET_DAILY_MAX = 5
+_PWD_RESET_DAILY_TTL = 24 * 3600
 
 # ── Limitation des tentatives de connexion ───────────────────────────────────
 # 5 échecs consécutifs sur un identifiant (normalisé en minuscules) → blocage
@@ -554,6 +559,17 @@ class AuthService:
         # Anti-spam : pas plus d'un envoi par minute
         cooldown_key = CacheKeys.password_reset_cooldown(email)
         if await cache_exists(cooldown_key):
+            return generic
+
+        # Plafond sur 24 h : 5 OTP maximum par email. On incrémente AVANT
+        # d'envoyer pour que les requêtes concurrentes partagent le compteur,
+        # et on répond avec la même enveloppe générique en cas de dépassement :
+        # un attaquant ne distingue pas « envoyé » de « quota atteint ».
+        daily_count = await cache_incr(
+            CacheKeys.password_reset_daily(email),
+            _PWD_RESET_DAILY_TTL,
+        )
+        if daily_count > _PWD_RESET_DAILY_MAX:
             return generic
 
         # Génère le code à 6 chiffres (zéros en tête possibles)

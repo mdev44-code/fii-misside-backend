@@ -1,11 +1,15 @@
+import logging
 import unicodedata
 import uuid
+from urllib.parse import urlparse
 
 import boto3
 from botocore.exceptions import ClientError, NoCredentialsError
 
 from app.config import settings
 from app.shared.exceptions import BusinessRuleError
+
+logger = logging.getLogger(__name__)
 
 # Extensions d'image autorisées
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
@@ -100,29 +104,88 @@ async def upload_profile_picture(
     return url
 
 
+def _extract_s3_key(url: str) -> str | None:
+    """Retrouve la clé S3 d'un objet à partir de son URL publique.
+
+    Trois cas de figure :
+
+    1. URL AWS standard ``https://<bucket>.s3.<region>.amazonaws.com/<key>``
+       — on retire le préfixe ``<bucket>/``.
+    2. Endpoint R2 ou MinIO ``<endpoint>/<bucket>/<key>`` — même logique.
+    3. **Domaine personnalisé** (ex. ``https://cdn.monasso.sn/<key>``) : le
+       nom du bucket n'apparaît NULLE PART dans l'URL. On tombe dans ce
+       cas quand ``AWS_S3_PUBLIC_URL`` est configuré sur un CNAME : la
+       clé est alors toute la portion ``path`` de l'URL. C'est le bug
+       qui laissait des fichiers orphelins sur R2.
+
+    Retourne ``None`` si on n'arrive pas à isoler une clé (URL vide,
+    mal formée, ou pointant vers un autre bucket qu'on ne connaît pas).
+    """
+    if not url:
+        return None
+
+    bucket = settings.aws_s3_bucket_name
+    public_url = settings.aws_s3_public_url
+
+    # Cas 3 d'abord : si un AWS_S3_PUBLIC_URL est configuré et que l'URL
+    # commence par lui, la clé est le chemin résiduel. Ça couvre le cas
+    # du domaine personnalisé où le bucket n'apparaît pas dans l'URL.
+    if public_url:
+        base = public_url.rstrip("/")
+        if url.startswith(base + "/"):
+            return url[len(base) + 1 :].lstrip("/") or None
+
+    # Cas 1 et 2 : le bucket apparaît dans l'URL — on isole ce qui suit.
+    if bucket and f"/{bucket}/" in url:
+        return url.split(f"/{bucket}/", 1)[1] or None
+    if bucket and url.startswith(f"{bucket}/"):
+        return url[len(bucket) + 1 :] or None
+
+    # Dernier recours : si tout le reste a échoué et que l'URL semble
+    # pointer vers notre propre endpoint, on prend le chemin tel quel.
+    parsed = urlparse(url)
+    if parsed.path:
+        return parsed.path.lstrip("/") or None
+
+    return None
+
+
 async def delete_profile_picture(url: str) -> None:
+    """Supprime un avatar sur S3/R2. Journalise si la suppression échoue.
+
+    On ne lève plus silencieusement : un fichier orphelin reste visible
+    des admins dans les logs, ce qui permet de rejouer ou de nettoyer.
+    """
     if not url:
         return
 
+    key = _extract_s3_key(url)
+    if not key:
+        logger.warning("delete_profile_picture: clé introuvable dans l'URL %s", url)
+        return
+
     try:
-        # Extraire la clé S3 depuis l'URL
-        bucket = settings.aws_s3_bucket_name
-        if bucket in url:
-            # Format : https://bucket.s3.region.amazonaws.com/profiles/...
-            key = url.split(f"{bucket}/")[-1] if f"{bucket}/" in url else None
-            if key:
-                client = _get_s3_client()
-                client.delete_object(Bucket=bucket, Key=key)
-    except Exception:
-        # Silencieux : si la suppression échoue, ce n'est pas bloquant
-        pass
+        client = _get_s3_client()
+        client.delete_object(Bucket=settings.aws_s3_bucket_name, Key=key)
+    except (ClientError, NoCredentialsError) as exc:
+        logger.warning(
+            "delete_profile_picture: suppression impossible (key=%s): %s",
+            key,
+            exc,
+        )
+    except Exception as exc:  # pragma: no cover - imprévu réseau
+        logger.warning(
+            "delete_profile_picture: erreur inattendue (key=%s): %s",
+            key,
+            exc,
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ARCHIVES — Types et limites
 # ─────────────────────────────────────────────────────────────────────────────
 
-ARCHIVE_MAX_FILE_SIZE = 500 * 1024 * 1024  # 500 Mo
+ARCHIVE_MAX_FILE_SIZE = 100 * 1024 * 1024  # 100 Mo
 
 ARCHIVE_ALLOWED = {
     "image/jpeg": ("image", {"jpg", "jpeg"}),
@@ -231,15 +294,32 @@ async def upload_archive(
 
 
 async def delete_archive(url: str) -> None:
-    """Supprime un fichier archive de R2. Silencieux si déjà supprimé."""
+    """Supprime un fichier archive de R2. Journalise si la suppression échoue.
+
+    Même logique de résolution de clé que l'avatar : on sait retrouver
+    la clé derrière un endpoint R2 ``<endpoint>/<bucket>/<key>`` comme
+    derrière un domaine personnalisé ``<cdn>/<key>``.
+    """
     if not url:
         return
+
+    key = _extract_s3_key(url)
+    if not key:
+        logger.warning("delete_archive: clé introuvable dans l'URL %s", url)
+        return
+
     try:
-        bucket = settings.aws_s3_bucket_name
-        if bucket in url:
-            key = url.split(f"{bucket}/")[-1] if f"{bucket}/" in url else None
-            if key:
-                client = _get_s3_client()
-                client.delete_object(Bucket=bucket, Key=key)
-    except Exception:
-        pass
+        client = _get_s3_client()
+        client.delete_object(Bucket=settings.aws_s3_bucket_name, Key=key)
+    except (ClientError, NoCredentialsError) as exc:
+        logger.warning(
+            "delete_archive: suppression impossible (key=%s): %s",
+            key,
+            exc,
+        )
+    except Exception as exc:  # pragma: no cover - imprévu réseau
+        logger.warning(
+            "delete_archive: erreur inattendue (key=%s): %s",
+            key,
+            exc,
+        )

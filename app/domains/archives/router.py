@@ -6,13 +6,16 @@ from app.domains.archives.schemas import UpdateArchiveRequest
 from app.domains.archives.service import ArchiveService
 from app.infrastructure.database.session import get_db
 from app.infrastructure.security.permissions import require_admin, require_admin_or_manager
+from app.infrastructure.storage.uploads import read_capped, verify_magic_bytes
 from app.shared.exceptions import BusinessRuleError
 from app.shared.response import success_response
 
 router = APIRouter()
 
-# Taille max : 500 Mo
-MAX_UPLOAD_SIZE = 500 * 1024 * 1024
+# Taille max : 100 Mo. On refuse plus tôt qu'avant (500 Mo) pour deux
+# raisons : les plans Render ont une RAM contrainte, et un plafond plus
+# bas réduit la surface d'un DoS par upload géant.
+MAX_UPLOAD_SIZE = 100 * 1024 * 1024
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -65,17 +68,22 @@ async def upload_archive(
     - Vidéo : MP4, WebM, MOV, AVI, WMV
     - Documents : PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT
     """
-    file_content = await file.read()
+    max_mb = MAX_UPLOAD_SIZE // (1024 * 1024)
+    file_content = await read_capped(
+        file,
+        max_bytes=MAX_UPLOAD_SIZE,
+        size_error=f"Le fichier ne doit pas dépasser {max_mb} Mo",
+    )
 
     if len(file_content) == 0:
         raise BusinessRuleError("Le fichier est vide")
 
-    if len(file_content) > MAX_UPLOAD_SIZE:
-        max_mb = MAX_UPLOAD_SIZE // (1024 * 1024)
-        raise BusinessRuleError(f"Le fichier ne doit pas dépasser {max_mb} Mo")
-
     content_type = file.content_type or "application/octet-stream"
     filename = file.filename or "archive"
+
+    # Signature du fichier VS content-type annoncé : empêche l'upload d'un
+    # exécutable renommé en « .png » ou d'un ZIP maquillé en « audio/mpeg ».
+    verify_magic_bytes(file_content, content_type)
 
     service = ArchiveService(db)
     archive = await service.upload_archive(

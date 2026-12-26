@@ -121,6 +121,28 @@ class Settings(BaseSettings):
     first_admin_email: str = ""
     first_admin_password: str = ""
 
+    # ── Résolution de l'IP cliente ────────────────────────────────────────────
+    # Source de vérité pour l'IP cliente derrière un ou plusieurs proxys.
+    # Valeurs :
+    #   - "cf-connecting-ip" : lire CF-Connecting-IP (défaut). Fiable UNIQUEMENT
+    #                          si l'application est effectivement derrière
+    #                          Cloudflare — sinon un client peut forger l'en-tête.
+    #   - "xff-last"         : dernière IP de X-Forwarded-For. À choisir derrière
+    #                          un proxy à un saut (Render direct) : la valeur
+    #                          ajoutée par le dernier proxy est la seule fiable.
+    #   - "xff-first"        : première IP de X-Forwarded-For. À choisir si vous
+    #                          contrôlez toute la chaîne de proxys ET qu'elle
+    #                          écrit toujours « client, proxy1, proxy2 ». Une
+    #                          mauvaise topologie laisse un attaquant falsifier
+    #                          cette valeur.
+    # Repli commun : ``request.client.host``.
+    client_ip_source: Literal["cf-connecting-ip", "xff-last", "xff-first"] = "cf-connecting-ip"
+    # Journalise, pour chaque appel au limiteur, les en-têtes X-Forwarded-For,
+    # CF-Connecting-IP, request.client.host, ainsi que l'IP finalement retenue.
+    # À activer pour diagnostiquer une topologie de proxy ou un faux positif
+    # de 429 ; à laisser à ``false`` en régime courant (bruit dans les logs).
+    log_client_ip: bool = False
+
     # ── Numéros de téléphone ──────────────────────────────────────────────────
     # Régions ISO-3166 alpha-2 acceptées pour les numéros stockés (CSV sans
     # espace). La canonicalisation (cf. app/shared/phone.py) rejette tout

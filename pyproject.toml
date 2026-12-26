@@ -38,9 +38,9 @@ email-validator = "^2.3.0"
 # pwdlib[argon2] : hash les mots de passe avec Argon2 (algorithme recommandé OWASP)
 #                  remplace passlib qui n'est plus maintenu
 # python-multipart : permet de recevoir des formulaires (requis par FastAPI)
-pyjwt = "^2.12.1"
+pyjwt = ">=2.15.0,<3.0.0"
 argon2-cffi = "^25.1.0"
-python-multipart = "^0.0.28"
+python-multipart = ">=0.0.31,<0.1.0"
 
 # ── Cache ─────────────────────────────────────────────────────────────────────
 # redis : connexion au serveur Redis pour stocker les sessions et tokens
@@ -54,6 +54,13 @@ apscheduler = ">=3.11.2,<4.0.0"
 
 # HTTP client (utilisé en prod pour le healthcheck)
 httpx = "^0.28.1"
+
+# ── Épinglages de sécurité (dépendances transitives) ─────────────────────────
+# starlette : transitive via FastAPI — on fixe un plancher pour tirer la version
+# qui corrige les vulnérabilités antérieures à 1.3.1.
+# urllib3 : transitive via botocore — plancher à 2.8.0 pour la même raison.
+starlette = ">=1.3.1"
+urllib3 = ">=2.8.0"
 
 # ── Téléphones ────────────────────────────────────────────────────────────────
 # phonenumbers (port Python de libphonenumber de Google) : parse, valide et

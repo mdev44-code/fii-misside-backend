@@ -16,6 +16,7 @@ from app.domains.auth.schemas import (
 )
 from app.domains.auth.service import AuthService
 from app.infrastructure.database.session import get_db
+from app.infrastructure.security.rate_limit import enforce_ip_rate_limit, get_client_ip
 from app.shared.response import success_response
 
 # APIRouter : un groupe de routes.
@@ -34,8 +35,9 @@ async def login(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
+    await enforce_ip_rate_limit(request, "login")
     service = AuthService(db)
-    ip = request.client.host if request.client else None
+    ip = get_client_ip(request)
     tokens = await service.login(data, ip_address=ip, user_agent=_ua(request))
     return success_response(data=tokens.model_dump(), message="Connexion réussie")
 
@@ -70,6 +72,7 @@ async def register_from_group(
     Crée un compte depuis un lien d'invitation groupée.
     Route publique. Le token reste valide après l'inscription.
     """
+    await enforce_ip_rate_limit(request, "register-group")
     service = AuthService(db)
     tokens = await service.register_from_group(data, user_agent=_ua(request))
     return success_response(
@@ -101,7 +104,7 @@ async def logout(
     le corps sert à retrouver la session à révoquer.
     """
     service = AuthService(db)
-    ip = request.client.host if request.client else None
+    ip = get_client_ip(request)
     await service.logout(data.refresh_token, ip_address=ip)
     await db.commit()
     return success_response(message="Déconnexion réussie")
@@ -115,7 +118,7 @@ async def logout_all(
 ):
     """Révoque toutes les sessions du membre connecté (tous appareils)."""
     service = AuthService(db)
-    ip = request.client.host if request.client else None
+    ip = get_client_ip(request)
     count = await service.logout_all(current_member, ip_address=ip)
     await db.commit()
     return success_response(
@@ -159,6 +162,7 @@ async def register_from_invite(
     Crée un compte depuis un lien d'invitation personnelle.
     Route publique. Le token est à usage unique.
     """
+    await enforce_ip_rate_limit(request, "register")
     service = AuthService(db)
     tokens = await service.register_from_invite(data, user_agent=_ua(request))
     return success_response(
@@ -206,9 +210,11 @@ async def get_me(
 @router.post("/forgot-password")
 async def forgot_password(
     data: ForgotPasswordRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """Étape 1 — Envoie un code OTP si un compte existe pour cet email."""
+    await enforce_ip_rate_limit(request, "forgot-password")
     service = AuthService(db)
     result = await service.request_password_reset(data)
     return success_response(
@@ -222,9 +228,11 @@ async def forgot_password(
 @router.post("/verify-reset-code")
 async def verify_reset_code(
     data: VerifyResetCodeRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """Étape 2 — Vérifie le code et renvoie un reset_token."""
+    await enforce_ip_rate_limit(request, "verify-reset-code")
     service = AuthService(db)
     result = await service.verify_reset_code(data)
     return success_response(data=result, message="Code vérifié.")
@@ -233,9 +241,11 @@ async def verify_reset_code(
 @router.post("/reset-password")
 async def reset_password(
     data: ResetPasswordRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """Étape 3 — Définit le nouveau mot de passe."""
+    await enforce_ip_rate_limit(request, "reset-password")
     service = AuthService(db)
     await service.reset_password(data)
     return success_response(

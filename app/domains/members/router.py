@@ -12,6 +12,7 @@ from app.domains.members.schemas import (
 from app.domains.members.service import MemberService
 from app.infrastructure.database.session import get_db
 from app.infrastructure.security.permissions import require_admin
+from app.infrastructure.storage.uploads import read_capped, verify_magic_bytes
 from app.shared.exceptions import BusinessRuleError
 from app.shared.response import success_response
 
@@ -67,16 +68,21 @@ async def upload_my_avatar(
     current_member=Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
 ):
-    file_content = await file.read()
-
-    if len(file_content) > MAX_UPLOAD_SIZE:
-        raise BusinessRuleError("La photo ne doit pas dépasser 5 Mo")
+    file_content = await read_capped(
+        file,
+        max_bytes=MAX_UPLOAD_SIZE,
+        size_error="La photo ne doit pas dépasser 5 Mo",
+    )
 
     if len(file_content) == 0:
         raise BusinessRuleError("Le fichier est vide")
 
     content_type = file.content_type or "application/octet-stream"
     filename = file.filename or "avatar"
+
+    # Signature du fichier VS content-type annoncé : empêche un fichier
+    # arbitraire renommé « avatar.png » de se retrouver stocké tel quel.
+    verify_magic_bytes(file_content, content_type)
 
     service = MemberService(db)
     updated = await service.upload_avatar(
