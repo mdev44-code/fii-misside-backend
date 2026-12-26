@@ -186,3 +186,17 @@ class CacheKeys:
     def password_reset_cooldown(email: str) -> str:
         """Anti-spam entre deux demandes. Ex: 'pwd_reset_cooldown:a@b.com'"""
         return f"pwd_reset_cooldown:{email}"
+
+    @staticmethod
+    def password_reset_daily(email: str) -> str:
+        """Compteur d'envois d'OTP sur 24 h pour un email."""
+        return f"pwd_reset_daily:{email}"
+
+    @staticmethod
+    def ip_rate(scope: str, ip_hash: str) -> str:
+        """Compteur de requêtes par IP pour un endpoint sensible.
+
+        ``scope`` nomme l'endpoint (``login``, ``register``, ...). On hash
+        l'IP pour ne jamais stocker d'identifiant réseau en clair.
+        """
+        return f"ip_rate:{scope}:{ip_hash}"

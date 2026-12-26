@@ -12,7 +12,23 @@ Règle importante sur les montants :
   les erreurs d'arrondi des floats sur les gros montants.
 """
 
+import math
+
 from pydantic import BaseModel, field_validator
+
+
+def _require_finite(value: float, field_label: str) -> float:
+    """Refuse ``nan`` et ``±inf`` : ces valeurs cassent les sommes BDD.
+
+    JSON autorise ``NaN``/``Infinity`` dans certaines bibliothèques
+    (dont pydantic selon la config) ; passés à Numeric(12,2), ils
+    provoquent soit une exception runtime peu claire, soit un solde
+    corrompu. On les refuse en entrée, une bonne fois pour toutes.
+    """
+    if not math.isfinite(value):
+        raise ValueError(f"{field_label} doit être un nombre fini")
+    return value
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # REQUESTS
@@ -30,6 +46,7 @@ class InitBalanceRequest(BaseModel):
     @field_validator("initial_balance")
     @classmethod
     def must_be_positive_or_zero(cls, v: float) -> float:
+        v = _require_finite(v, "Le solde initial")
         if v < 0:
             raise ValueError("Le solde initial ne peut pas être négatif")
         return v
@@ -54,6 +71,7 @@ class ConfirmDepositRequest(BaseModel):
     @field_validator("amount")
     @classmethod
     def must_be_positive(cls, v: float) -> float:
+        v = _require_finite(v, "Le montant")
         if v <= 0:
             raise ValueError("Le montant doit être supérieur à 0")
         return v
@@ -76,6 +94,7 @@ class ExpenseRequest(BaseModel):
     @field_validator("amount")
     @classmethod
     def must_be_positive(cls, v: float) -> float:
+        v = _require_finite(v, "Le montant")
         if v <= 0:
             raise ValueError("Le montant doit être supérieur à 0")
         return v

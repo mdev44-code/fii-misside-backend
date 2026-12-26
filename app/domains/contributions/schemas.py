@@ -6,7 +6,19 @@ Il s'appuie sur les settings de l'association pour connaître le mode
 (libre ou fixe) et le montant attendu.
 """
 
+import math
+
 from pydantic import BaseModel, field_validator
+
+
+def _require_finite(value: float, field_label: str) -> float:
+    """Refuse ``nan`` et ``±inf`` — cf. ``treasury/schemas.py`` pour le
+    motif détaillé (ces valeurs corrompent les sommes Numeric côté BDD).
+    """
+    if not math.isfinite(value):
+        raise ValueError(f"{field_label} doit être un nombre fini")
+    return value
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # REQUESTS
@@ -20,6 +32,13 @@ class DeclareContributionRequest(BaseModel):
 class UpdateAssociationSettingsRequest(BaseModel):
     contribution_mode: str
     fixed_amount: float | None = None
+
+    @field_validator("fixed_amount")
+    @classmethod
+    def fixed_amount_finite(cls, v: float | None) -> float | None:
+        if v is None:
+            return v
+        return _require_finite(v, "Le montant fixe")
 
     def model_post_init(self, __context) -> None:
         if self.contribution_mode == "fixed" and not self.fixed_amount:
@@ -44,7 +63,10 @@ class TreasurerAddContributionRequest(BaseModel):
     @field_validator("amount")
     @classmethod
     def amount_must_be_positive(cls, v: float | None) -> float | None:
-        if v is not None and v <= 0:
+        if v is None:
+            return v
+        v = _require_finite(v, "Le montant")
+        if v <= 0:
             raise ValueError("Le montant doit être supérieur à 0")
         return v
 

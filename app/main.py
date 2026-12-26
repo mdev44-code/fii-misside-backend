@@ -35,11 +35,16 @@ async def lifespan(app: FastAPI):
     await close_redis()
 
 
-# Origines autorisées — lues depuis .env + Angular dev ajouté explicitement
-_ALLOWED_ORIGINS: set[str] = set(settings.cors_origins) | {
-    "http://localhost:4200",
-    "http://127.0.0.1:4200",
-}
+# Origines autorisées — lues depuis .env. On n'ajoute localhost QUE hors
+# production : en prod, la seule source d'origines doit être ALLOWED_ORIGINS
+# du .env. Sinon un attaquant local (ou un sous-domaine `localhost` d'une
+# attaque DNS-rebinding) hériterait d'un passe-droit permanent.
+_ALLOWED_ORIGINS: set[str] = set(settings.cors_origins)
+if not settings.is_production:
+    _ALLOWED_ORIGINS |= {
+        "http://localhost:4200",
+        "http://127.0.0.1:4200",
+    }
 
 print(f"✅ ALLOWED_ORIGINS: {_ALLOWED_ORIGINS}")
 
