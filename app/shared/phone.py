@@ -4,8 +4,8 @@ phone.py — Canonicalisation des numéros de téléphone.
 Point d'entrée unique pour valider un numéro et le stocker en base
 sous sa forme E.164 (``+221771234567``). Utilisé par :
 
-- l'inscription (schémas ``RegisterFromInviteRequest``,
-  ``RegisterFromGroupRequest``, ``RegisterFromGroupInviteRequest``) ;
+- l'inscription (schémas ``RegisterFromInviteRequest`` et
+  ``RegisterFromGroupRequest``) ;
 - la mise à jour de profil (``UpdateProfileRequest``) ;
 - le seed (``FIRST_ADMIN_PHONE``) ;
 - le login, uniquement pour normaliser un identifiant local en forme

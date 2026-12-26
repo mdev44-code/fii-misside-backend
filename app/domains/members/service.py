@@ -3,28 +3,23 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from argon2 import PasswordHasher
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.domains.auth.schemas import TokenResponse
 from app.domains.auth.sessions import session_store
 from app.domains.members.schemas import (
     CreateGroupInviteRequest,
     GroupInviteResponse,
-    GroupInviteValidationResponse,
     InviteMemberRequest,
     InviteMemberResponse,
     MemberResponse,
     OrgChartMemberResponse,
     OrgChartResponse,
-    RegisterFromGroupInviteRequest,
     UpdateProfileRequest,
 )
 from app.infrastructure.cache.redis import CacheKeys, cache_set
 from app.infrastructure.database.models import AuditLog, GroupInvitation, Member
-from app.infrastructure.security.jwt import create_access_token, create_refresh_token
 from app.infrastructure.storage.s3 import delete_profile_picture, upload_profile_picture
 from app.shared.enums import AuditAction, MemberStatus, Role
 from app.shared.exceptions import (
@@ -33,8 +28,6 @@ from app.shared.exceptions import (
     ForbiddenError,
     NotFoundError,
 )
-
-_hasher = PasswordHasher()
 
 
 class MemberService:
@@ -366,15 +359,16 @@ class MemberService:
         data: CreateGroupInviteRequest,
         created_by: Member,
     ) -> GroupInviteResponse:
-        # 1. Valider le rôle
-        valid_roles = {r.value for r in Role}
-        if data.default_role not in valid_roles:
+        # Un lien de groupe ne peut JAMAIS attribuer autre chose que le rôle
+        # ``member``. Les rôles à privilèges (admin, treasurer, manager) sont
+        # réservés à l'invitation personnelle one-time ou à la promotion après
+        # inscription via ``PATCH /members/{id}/role``.
+        if data.default_role != Role.MEMBER.value:
             raise BusinessRuleError(
-                f"Rôle invalide : '{data.default_role}'. "
-                f"Valeurs acceptées : {', '.join(valid_roles)}"
+                "Un lien d'invitation groupé ne peut attribuer que le rôle « member »."
             )
 
-        # 2. Générer un token unique (48 bytes → 64 chars URL-safe)
+        # Générer un token unique (48 bytes → 64 chars URL-safe)
         # Plus long que le token personnel (32 bytes) pour plus de sécurité
         # car il sera partagé publiquement dans des groupes
         token = secrets.token_urlsafe(48)
@@ -491,178 +485,3 @@ class MemberService:
         await self._db.flush()
 
         return GroupInviteResponse.from_model(invite, settings.frontend_url)
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # VALIDATION DU TOKEN (route publique)
-    # ─────────────────────────────────────────────────────────────────────────
-
-    async def validate_group_token(self, token: str) -> GroupInviteValidationResponse:
-        """
-        Vérifie si un token de groupe est valide.
-
-        Appelé par le frontend AVANT d'afficher le formulaire d'inscription
-        pour éviter de laisser l'utilisateur remplir un long formulaire
-        puis se faire rejeter.
-
-        Un token est valide si :
-          1. Il existe en BDD
-          2. is_active = True
-          3. expires_at > maintenant
-          4. use_count < max_uses (si max_uses défini)
-        """
-        result = await self._db.execute(
-            select(GroupInvitation).where(GroupInvitation.token == token)
-        )
-        invite = result.scalar_one_or_none()
-
-        if not invite:
-            return GroupInviteValidationResponse(
-                is_valid=False,
-                default_role="member",
-                label=None,
-                expires_at="",
-                message="Ce lien d'invitation est invalide ou n'existe pas.",
-            )
-
-        now = datetime.now(UTC)
-
-        # Vérifier expiration
-        if invite.expires_at < now:
-            return GroupInviteValidationResponse(
-                is_valid=False,
-                default_role=invite.default_role,
-                label=invite.label,
-                expires_at=invite.expires_at.isoformat(),
-                message="Ce lien d'invitation a expiré. Demandez un nouveau lien à l'administrateur.",
-            )
-
-        # Vérifier désactivation manuelle
-        if not invite.is_active:
-            return GroupInviteValidationResponse(
-                is_valid=False,
-                default_role=invite.default_role,
-                label=invite.label,
-                expires_at=invite.expires_at.isoformat(),
-                message="Ce lien d'invitation a été désactivé par l'administrateur.",
-            )
-
-        # Vérifier quota
-        if invite.max_uses is not None and invite.use_count >= invite.max_uses:
-            return GroupInviteValidationResponse(
-                is_valid=False,
-                default_role=invite.default_role,
-                label=invite.label,
-                expires_at=invite.expires_at.isoformat(),
-                message=f"Ce lien d'invitation a atteint son nombre maximum d'utilisations ({invite.max_uses}).",
-            )
-
-        return GroupInviteValidationResponse(
-            is_valid=True,
-            default_role=invite.default_role,
-            label=invite.label,
-            expires_at=invite.expires_at.isoformat(),
-            message="Lien valide. Vous pouvez créer votre compte.",
-        )
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # INSCRIPTION VIA LIEN GROUPÉ
-    # ─────────────────────────────────────────────────────────────────────────
-
-    async def register_from_group_invite(
-        self,
-        data: RegisterFromGroupInviteRequest,
-    ) -> TokenResponse:
-        # 1. Récupérer et valider l'invitation
-        result = await self._db.execute(
-            select(GroupInvitation).where(GroupInvitation.token == data.group_token)
-        )
-        invite = result.scalar_one_or_none()
-
-        if not invite:
-            raise BusinessRuleError(
-                "Ce lien d'invitation est invalide ou n'existe pas. "
-                "Demandez un nouveau lien à l'administrateur."
-            )
-
-        now = datetime.now(UTC)
-
-        if invite.expires_at < now:
-            raise BusinessRuleError(
-                "Ce lien d'invitation a expiré. Demandez un nouveau lien à l'administrateur."
-            )
-
-        if not invite.is_active:
-            raise BusinessRuleError("Ce lien d'invitation a été désactivé par l'administrateur.")
-
-        if invite.max_uses is not None and invite.use_count >= invite.max_uses:
-            raise BusinessRuleError(
-                f"Ce lien d'invitation a atteint son nombre maximum "
-                f"d'utilisations ({invite.max_uses})."
-            )
-
-        # 2. Vérifier unicité téléphone
-        existing_phone = await self._db.execute(
-            select(Member).where(Member.phone_number == data.phone_number)
-        )
-        if existing_phone.scalar_one_or_none():
-            raise ConflictError(
-                f"Un compte avec le numéro {data.phone_number} existe déjà. "
-                "Connectez-vous ou utilisez un autre numéro."
-            )
-
-        # Vérifier unicité email si fourni
-        if data.email:
-            existing_email = await self._db.execute(
-                select(Member).where(Member.email == data.email)
-            )
-            if existing_email.scalar_one_or_none():
-                raise ConflictError(
-                    f"Un compte avec l'email {data.email} existe déjà. "
-                    "Connectez-vous ou utilisez un autre email."
-                )
-
-        # 3. Créer le membre directement ACTIVE
-        # Pas de PENDING ici : la personne remplit tout d'un coup
-        member = Member(
-            full_name=data.full_name,
-            phone_number=data.phone_number,
-            email=data.email,
-            password_hash=_hasher.hash(data.password),
-            role=invite.default_role,
-            status=MemberStatus.ACTIVE,
-            joined_at=now,
-            # Pas d'invitation_token : ce membre vient d'un lien de groupe
-            invitation_token=None,
-            invited_at=None,
-        )
-        self._db.add(member)
-        await self._db.flush()
-
-        # 4. Incrémenter le compteur d'utilisations du lien
-        invite.use_count += 1
-        await self._db.flush()
-
-        # 5. Ouvrir une session par appareil et émettre la paire de jetons.
-        import uuid as _uuid
-
-        jti = str(_uuid.uuid4())
-        session = await session_store.create(
-            member_id=str(member.id),
-            role=str(member.role),
-            user_agent=None,
-            refresh_jti=jti,
-        )
-        access_token = create_access_token(
-            subject=str(member.id),
-            sid=session.sid,
-            extra_claims={"role": member.role, "name": member.full_name},
-        )
-        refresh_token = create_refresh_token(subject=str(member.id), sid=session.sid, jti=jti)
-
-        return TokenResponse(
-            access_token=access_token,
-            refresh_token=refresh_token,
-            member_id=str(member.id),
-            full_name=member.full_name,
-            role=member.role,
-        )

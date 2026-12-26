@@ -150,10 +150,6 @@ class CacheKeys:
         return f"invitation:{token}"
 
     @staticmethod
-    def group_invite_token(token: str) -> str:
-        return f"group_invite:{token}"
-
-    @staticmethod
     def login_attempts(identifier_hash: str) -> str:
         """
         Compteur d'échecs de login pour un identifiant.
