@@ -485,4 +485,3 @@ class MemberService:
         await self._db.flush()
 
         return GroupInviteResponse.from_model(invite, settings.frontend_url)
-
