@@ -1,6 +1,7 @@
 import base64
 import binascii
 import json
+import re
 import uuid
 from datetime import UTC, datetime
 
@@ -20,6 +21,8 @@ from app.domains.treasury.schemas import (
     EligibleFamilyResponse,
     EligibleResponse,
     ExpenseRequest,
+    OperationDetailResponse,
+    OperationLine,
     OperationMonth,
     OperationResponse,
     OperationsPage,
@@ -1155,6 +1158,199 @@ class TreasuryService:
         del group_keys
 
         return OperationsPage(operations=operations, next_cursor=next_cursor, total=total)
+
+    # Descriptions auto-générées côté serveur pour un dépôt individuel.
+    # Un ``note`` d'opération ne renvoie une description de dépôt que si
+    # elle a bien été saisie par le trésorier : ces patrons permettent de
+    # distinguer le texte généré automatiquement du texte client.
+    _AUTO_DEPOSIT_DESCRIPTION_PATTERNS = (
+        # confirm_deposit : « Cotisation de <nom> — <montant> FCFA ».
+        re.compile(r"^Cotisation de .+ — [\d,]+ FCFA$"),
+        # contributions/service : « Cotisation <nom> — MM/YYYY ».
+        re.compile(r"^Cotisation .+ — \d{2}/\d{4}$"),
+    )
+
+    @classmethod
+    def _deposit_note(cls, description: str | None) -> str | None:
+        """Renvoie la description seulement si saisie par le trésorier.
+
+        Pour un dépôt, la description peut être soit saisie par le
+        trésorier (``POST /treasury/deposit`` avec ``description``), soit
+        générée automatiquement (fallback de ``confirm_deposit`` ou
+        toujours pour ``POST /contributions``). Seule la première doit
+        remonter dans ``note``.
+        """
+        if description is None:
+            return None
+        if any(p.match(description) for p in cls._AUTO_DEPOSIT_DESCRIPTION_PATTERNS):
+            return None
+        return description
+
+    async def get_operation(self, operation_id: str) -> OperationDetailResponse:
+        """Détail d'une opération = toutes les lignes du groupe ``coalesce(batch_id, id)``.
+
+        - ``operation_id`` mal formé → ``ValidationError`` (422).
+        - Groupe vide → ``NotFoundError`` (404).
+        - Nombre de requêtes constant : 1 (lignes + cotisation liée) +
+          jusqu'à 3 bulk-lookups (trésorier, projet, membres).
+        """
+        try:
+            op_uuid = uuid.UUID(operation_id)
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise ValidationError("Identifiant d'opération invalide") from exc
+
+        group_key = func.coalesce(Transaction.batch_id, Transaction.id)
+
+        # 1 seule requête pour toutes les lignes + leur cotisation éventuelle.
+        rows_result = await self._db.execute(
+            select(
+                Transaction.id.label("tx_id"),
+                Transaction.kind,
+                Transaction.amount,
+                Transaction.balance_after,
+                Transaction.performed_at,
+                Transaction.performed_by,
+                Transaction.member_id,
+                Transaction.project_id,
+                Transaction.family_name,
+                Transaction.description,
+                Contribution.contribution_month,
+                Contribution.contribution_year,
+            )
+            .select_from(Transaction)
+            .outerjoin(Contribution, Contribution.transaction_id == Transaction.id)
+            .where(group_key == op_uuid)
+        )
+        rows = rows_result.all()
+        if not rows:
+            raise NotFoundError("Opération", operation_id)
+
+        first = rows[0]
+        kind_str = first.kind
+        total_amount = float(sum(float(r.amount) for r in rows))
+        # Toutes les lignes d'un groupe partagent le même ``kind`` : pour
+        # un deposit/family/arrears, les ``balance_after`` sont croissants ;
+        # pour expense et init, il n'y a qu'une ligne.
+        balance_after = max(float(r.balance_after) for r in rows)
+        performed_at = min(r.performed_at for r in rows)
+        performed_by_id = first.performed_by
+        project_id = first.project_id
+        family_name = first.family_name
+        description = next((r.description for r in rows if r.description is not None), None)
+
+        # balance_before : dépend du type d'opération.
+        if kind_str == TransactionKind.INIT.value:
+            balance_before: float | None = None
+        elif kind_str == TransactionKind.EXPENSE.value:
+            balance_before = balance_after + total_amount
+        else:  # deposit, family, arrears
+            balance_before = balance_after - total_amount
+
+        # Bulk-lookups constants.
+        performed_by_name = ""
+        if performed_by_id is not None:
+            res = await self._db.execute(
+                select(Member.full_name).where(Member.id == performed_by_id)
+            )
+            performed_by_name = res.scalar_one_or_none() or ""
+
+        project_title: str | None = None
+        if project_id is not None:
+            res = await self._db.execute(select(Project.title).where(Project.id == project_id))
+            project_title = res.scalar_one_or_none()
+
+        member_ids_needed = {r.member_id for r in rows if r.member_id is not None}
+        members_by_id: dict[uuid.UUID, str] = {}
+        if member_ids_needed:
+            res = await self._db.execute(
+                select(Member.id, Member.full_name).where(Member.id.in_(member_ids_needed))
+            )
+            members_by_id = {mid: name for mid, name in res.all()}
+
+        # Construction des lignes selon le type.
+        lines: list[OperationLine] = []
+        if kind_str == TransactionKind.FAMILY.value:
+            lines = [
+                OperationLine(
+                    member_name=members_by_id.get(r.member_id) if r.member_id else None,
+                    amount=float(r.amount),
+                    month=r.contribution_month,
+                    year=r.contribution_year,
+                )
+                for r in rows
+            ]
+            # Trié par nom ; les noms ``None`` (membre supprimé) en fin.
+            lines.sort(key=lambda ln: (ln.member_name is None, ln.member_name or ""))
+        elif kind_str == TransactionKind.ARREARS.value:
+            lines = [
+                OperationLine(
+                    member_name=members_by_id.get(r.member_id) if r.member_id else None,
+                    amount=float(r.amount),
+                    month=r.contribution_month,
+                    year=r.contribution_year,
+                )
+                for r in rows
+            ]
+            lines.sort(key=lambda ln: (ln.year or 0, ln.month or 0))
+        elif kind_str == TransactionKind.DEPOSIT.value:
+            r = rows[0]
+            lines = [
+                OperationLine(
+                    member_name=members_by_id.get(r.member_id) if r.member_id else None,
+                    amount=float(r.amount),
+                    month=r.contribution_month,
+                    year=r.contribution_year,
+                )
+            ]
+        # expense et init : lines reste vide.
+
+        # Champs calculés pour la compatibilité avec OperationResponse.
+        is_family = kind_str == TransactionKind.FAMILY.value
+        member_name: str | None = None
+        if not is_family and first.member_id is not None:
+            member_name = members_by_id.get(first.member_id)
+        member_count = len(rows) if is_family else None
+
+        months: list[OperationMonth] | None = None
+        if kind_str == TransactionKind.ARREARS.value:
+            pairs = sorted(
+                {
+                    (r.contribution_month, r.contribution_year)
+                    for r in rows
+                    if r.contribution_month is not None and r.contribution_year is not None
+                },
+                key=lambda t: (t[1], t[0]),
+            )
+            months = [OperationMonth(month=m, year=y) for m, y in pairs]
+
+        # ``note`` : description "utile" selon le type d'opération.
+        if kind_str == TransactionKind.EXPENSE.value:
+            note = description
+        elif kind_str == TransactionKind.DEPOSIT.value:
+            note = self._deposit_note(description)
+        else:  # family, arrears, init
+            note = None
+
+        reference = str(op_uuid)[:8].upper()
+
+        return OperationDetailResponse(
+            id=str(op_uuid),
+            reference=reference,
+            kind=kind_str,
+            amount=total_amount,
+            balance_after=balance_after,
+            balance_before=balance_before,
+            performed_at=performed_at.isoformat(),
+            performed_by_name=performed_by_name,
+            member_name=member_name,
+            family_name=family_name,
+            member_count=member_count,
+            months=months,
+            description=description,
+            project_title=project_title,
+            note=note,
+            lines=lines,
+        )
 
     async def get_transactions(
         self,

@@ -374,6 +374,42 @@ class OperationsPage(BaseModel):
     total: int
 
 
+class OperationLine(BaseModel):
+    """Une ligne de détail d'une opération.
+
+    - ``member_name`` : nom du membre concerné, ``null`` si le membre a été
+      supprimé entre-temps (les transactions survivent à la suppression).
+    - ``amount`` : montant de la ligne.
+    - ``month`` / ``year`` : viennent de la Contribution liée ; ``null`` si
+      la transaction n'est reliée à aucune cotisation.
+    """
+
+    member_name: str | None
+    amount: float
+    month: int | None
+    year: int | None
+
+
+class OperationDetailResponse(OperationResponse):
+    """Détail d'une opération = tous les champs de la liste plus :
+
+    - ``reference`` : 8 premiers caractères de l'identifiant, en majuscules ;
+    - ``balance_before`` : solde avant l'opération (``null`` pour un init) ;
+    - ``note`` : description saisie par le trésorier — complète pour une
+      dépense, uniquement si saisie manuellement pour un dépôt (les textes
+      générés automatiquement sont masqués), ``null`` sinon ;
+    - ``lines`` : détail des lignes du groupe — une par membre pour une
+      cotisation familiale (triées par nom), une par mois d'arriéré
+      (du plus ancien au plus récent), une seule ligne pour un dépôt
+      individuel, liste vide pour une dépense ou un init.
+    """
+
+    reference: str
+    balance_before: float | None
+    note: str | None
+    lines: list[OperationLine]
+
+
 class TransactionResponse(BaseModel):
     """
     Représentation d'une transaction (dépôt, dépense ou ajustement).
