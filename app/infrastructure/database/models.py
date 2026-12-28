@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -176,7 +177,32 @@ class TreasuryBalance(Base, UUIDMixin):
 class Transaction(Base, UUIDMixin, TimestampMixin):
     __tablename__ = "transactions"
 
+    __table_args__ = (
+        # Pagination stable de l'historique : tri par (performed_at DESC, id DESC).
+        Index(
+            "ix_transactions_perfat_id_desc",
+            "performed_at",
+            "id",
+        ),
+        # Regroupement des lignes d'une même action du trésorier.
+        Index("ix_transactions_batch_id", "batch_id"),
+    )
+
     type: Mapped[str] = mapped_column(String(20), nullable=False)
+    # Nature métier d'une écriture (deposit | family | arrears | expense | init).
+    # NOT NULL après backfill ; cf. migration 2b3a5f4c7e91.
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    # Partagé par toutes les lignes d'une même action du trésorier
+    # (cotisation familiale, règlement d'arriérés multi-mois…). NULL pour
+    # les lignes historiques non backfillables : elles forment un groupe
+    # d'elles-mêmes via coalesce(batch_id, id).
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+    )
+    # Snapshot du nom de la famille au moment du dépôt familial. Reste
+    # affichable si la famille est renommée ou supprimée plus tard.
+    family_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
     amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
     balance_after: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
 

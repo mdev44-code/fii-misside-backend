@@ -60,7 +60,8 @@ class ConfirmDepositRequest(BaseModel):
     member_id      : qui a cotisé
     amount         : montant réellement reçu (peut différer en mode libre)
     contribution_id: optionnel — pour lier à une contribution déclarée existante
-    description    : note optionnelle (ex: "cotisation juillet 2025")
+    description    : note optionnelle (ex: "cotisation juillet 2025"),
+                     limitée à 100 caractères après strip
     """
 
     member_id: str
@@ -74,6 +75,18 @@ class ConfirmDepositRequest(BaseModel):
         v = _require_finite(v, "Le montant")
         if v <= 0:
             raise ValueError("Le montant doit être supérieur à 0")
+        return v
+
+    @field_validator("description")
+    @classmethod
+    def description_max_length(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            return None
+        if len(v) > 100:
+            raise ValueError("La description ne doit pas dépasser 100 caractères")
         return v
 
 
@@ -107,6 +120,8 @@ class ExpenseRequest(BaseModel):
             raise ValueError("La description est obligatoire pour une dépense")
         if len(v) < 5:
             raise ValueError("La description doit faire au moins 5 caractères")
+        if len(v) > 100:
+            raise ValueError("La description ne doit pas dépasser 100 caractères")
         return v
 
 
@@ -296,6 +311,67 @@ class ArrearsPaymentResponse(BaseModel):
     total_amount: float
     balance_after: float
     transactions: list[ArrearsMonthTransactionResponse]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OPÉRATIONS GROUPÉES — GET /treasury/operations
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class OperationMonth(BaseModel):
+    """Un mois présent dans une opération d'arriérés."""
+
+    month: int
+    year: int
+
+
+class OperationResponse(BaseModel):
+    """Une opération = une action du trésorier.
+
+    Peut couvrir plusieurs lignes de ``transactions`` quand il s'agit
+    d'une cotisation familiale ou d'un règlement d'arriérés multi-mois.
+
+    - ``id`` : clé de groupe (coalesce(batch_id, id)) ;
+    - ``kind`` : deposit | family | arrears | expense | init ;
+    - ``amount`` : somme des lignes du groupe ;
+    - ``balance_after`` : solde après la dernière écriture du groupe ;
+    - ``performed_at`` : horodatage partagé par les lignes ;
+    - ``performed_by_name`` : nom du trésorier ;
+    - ``member_name`` : membre concerné pour une opération individuelle,
+      ``null`` pour une cotisation familiale ou une dépense ;
+    - ``family_name`` : nom de la famille pour une cotisation familiale ;
+    - ``member_count`` : nombre de membres pour une cotisation familiale,
+      ``null`` sinon ;
+    - ``months`` : mois d'arriérés, du plus ancien au plus récent
+      (uniquement pour ``kind='arrears'``) ;
+    - ``description`` : description représentative (une des lignes) ;
+    - ``project_title`` : titre du projet lié pour une dépense.
+    """
+
+    id: str
+    kind: str
+    amount: float
+    balance_after: float
+    performed_at: str
+    performed_by_name: str
+    member_name: str | None
+    family_name: str | None
+    member_count: int | None
+    months: list[OperationMonth] | None
+    description: str | None
+    project_title: str | None
+
+
+class OperationsPage(BaseModel):
+    """Page d'opérations avec curseur opaque.
+
+    ``next_cursor`` est ``null`` quand il n'y a plus de pages.
+    ``total`` est le nombre d'opérations correspondant au filtre.
+    """
+
+    operations: list[OperationResponse]
+    next_cursor: str | None
+    total: int
 
 
 class TransactionResponse(BaseModel):
