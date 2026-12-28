@@ -13,6 +13,8 @@ La transparence financière est un choix délibéré :
   Seul le comptable (+ admin) peut modifier.
 """
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -200,6 +202,30 @@ async def record_arrears(
             f"{result.balance_after:,.0f} FCFA"
         ),
     )
+
+
+@router.get("/operations")
+async def list_operations(
+    current_member=Depends(get_current_member),
+    db: AsyncSession = Depends(get_db),
+    kind: Literal["deposit", "arrears", "expense"] | None = Query(default=None),
+    limit: int = Query(default=10, ge=1, le=50),
+    cursor: str | None = Query(default=None),
+):
+    """Historique groupé : une opération = une action du trésorier.
+
+    Accessible à tous les membres (mêmes droits que ``GET /treasury/transactions``).
+
+    Paramètres :
+      - ``kind``   : optionnel. ``deposit`` inclut les cotisations familiales.
+                     Valeur hors ``deposit|arrears|expense`` → 422.
+      - ``limit``  : 1 → 50, défaut 10.
+      - ``cursor`` : opaque. Invalide → 422. Un groupe n'est jamais coupé
+                     entre deux pages.
+    """
+    service = TreasuryService(db)
+    page = await service.get_operations(kind=kind, limit=limit, cursor=cursor)
+    return success_response(data=page.model_dump())
 
 
 @router.get("/transactions")

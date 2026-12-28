@@ -25,7 +25,7 @@ from app.infrastructure.database.models import (
     Member,
     Transaction,
 )
-from app.shared.enums import ContributionStatus, MemberStatus
+from app.shared.enums import ContributionStatus, MemberStatus, TransactionKind
 from app.shared.exceptions import (
     BusinessRuleError,
     ConflictError,
@@ -294,6 +294,9 @@ class FamilyService:
         running_balance = float(treasury.balance)
 
         # ── 6. Crée une Transaction + Contribution par membre éligible ─────
+        # Toutes les lignes partagent le même ``batch_id`` : côté historique
+        # groupé, une cotisation familiale = UNE opération du trésorier.
+        family_batch_id = uuid.uuid4()
         contribution_results: list[dict] = []
         for member, amount in zip(eligible_members, per_member_amounts, strict=True):
             running_balance += amount
@@ -311,6 +314,9 @@ class FamilyService:
                 performed_at=now,
             )
             tx.type = "deposit"
+            tx.kind = TransactionKind.FAMILY.value
+            tx.batch_id = family_batch_id
+            tx.family_name = family.name
             self._db.add(tx)
             await self._db.flush()
 

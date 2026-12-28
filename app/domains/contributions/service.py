@@ -1,3 +1,4 @@
+import uuid
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -20,7 +21,7 @@ from app.infrastructure.database.models import (
     Member,
     Transaction,
 )
-from app.shared.enums import ContributionStatus, MemberStatus
+from app.shared.enums import ContributionStatus, MemberStatus, TransactionKind
 from app.shared.exceptions import BusinessRuleError, ConflictError, NotFoundError
 
 
@@ -396,6 +397,8 @@ class ContributionService:
             performed_at=now,
         )
         transaction.type = "deposit"
+        transaction.kind = TransactionKind.DEPOSIT.value
+        transaction.batch_id = uuid.uuid4()
         self._db.add(transaction)
         await self._db.flush()  # Génère transaction.id
 

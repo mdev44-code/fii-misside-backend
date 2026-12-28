@@ -59,6 +59,22 @@ class TransactionType(StrEnum):
     ADJUSTMENT = "adjustment"
 
 
+class TransactionKind(StrEnum):
+    """Nature métier d'une écriture — pour l'historique groupé.
+
+    Plus fine que ``TransactionType`` : plusieurs ``kind`` différents
+    partagent le même ``type``. Exemple : ``deposit``, ``family`` et
+    ``arrears`` sont tous des ``type=deposit`` en comptabilité, mais
+    correspondent à trois actions distinctes du trésorier.
+    """
+
+    DEPOSIT = "deposit"
+    FAMILY = "family"
+    ARREARS = "arrears"
+    EXPENSE = "expense"
+    INIT = "init"
+
+
 class TransactionStatus(StrEnum):
     CONFIRMED = "confirmed"
     PENDING_APPROVAL = "pending_approval"

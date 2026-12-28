@@ -1,7 +1,10 @@
+import base64
+import binascii
+import json
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domains.notifications.service import NotificationService
@@ -17,6 +20,9 @@ from app.domains.treasury.schemas import (
     EligibleFamilyResponse,
     EligibleResponse,
     ExpenseRequest,
+    OperationMonth,
+    OperationResponse,
+    OperationsPage,
     TransactionResponse,
     TreasurySummaryResponse,
 )
@@ -36,6 +42,7 @@ from app.shared.enums import (
     ContributionStatus,
     MemberStatus,
     ProjectStatus,
+    TransactionKind,
     TransactionStatus,
     TransactionType,
 )
@@ -43,6 +50,7 @@ from app.shared.exceptions import (
     BusinessRuleError,
     ConflictError,
     NotFoundError,
+    ValidationError,
 )
 
 # Statuts qui interdisent toute nouvelle dépense sur un projet
@@ -147,6 +155,8 @@ class TreasuryService:
         # Trace l'initialisation dans l'historique des transactions
         tx = Transaction(
             type=TransactionType.ADJUSTMENT,
+            kind=TransactionKind.INIT,
+            batch_id=uuid.uuid4(),
             amount=initial_balance,
             balance_after=initial_balance,
             performed_by=treasurer.id,
@@ -254,6 +264,8 @@ class TreasuryService:
         # 3. Crée la transaction
         tx = Transaction(
             type=TransactionType.DEPOSIT,
+            kind=TransactionKind.DEPOSIT,
+            batch_id=uuid.uuid4(),
             amount=data.amount,
             balance_after=new_balance,
             member_id=uuid.UUID(data.member_id),
@@ -331,6 +343,8 @@ class TreasuryService:
 
         tx = Transaction(
             type=TransactionType.EXPENSE,
+            kind=TransactionKind.EXPENSE,
+            batch_id=uuid.uuid4(),
             amount=data.amount,
             balance_after=new_balance,
             performed_by=treasurer.id,
@@ -436,10 +450,17 @@ class TreasuryService:
         now = datetime.now(UTC)
         start, end = self._current_month_window(now)
 
+        # Montants : somme des lignes (les lignes d'une même action
+        # restent individuelles en comptabilité).
+        # Compte : nombre d'OPÉRATIONS (groupes) = nb de coalesce(batch_id,id)
+        # distincts. Une cotisation familiale ou un règlement d'arriérés
+        # multi-mois compte pour 1, pas pour N.
+        group_key = func.coalesce(Transaction.batch_id, Transaction.id)
+
         deposit_stmt = (
             select(
                 func.coalesce(func.sum(Transaction.amount), 0),
-                func.count(Transaction.id),
+                func.count(func.distinct(group_key)),
             )
             .select_from(Transaction)
             .outerjoin(Contribution, Contribution.transaction_id == Transaction.id)
@@ -462,7 +483,7 @@ class TreasuryService:
 
         expense_stmt = select(
             func.coalesce(func.sum(Transaction.amount), 0),
-            func.count(Transaction.id),
+            func.count(func.distinct(group_key)),
         ).where(
             Transaction.type == TransactionType.EXPENSE,
             Transaction.status == TransactionStatus.CONFIRMED,
@@ -797,6 +818,9 @@ class TreasuryService:
         running_balance = float(balance.balance)
         results: list[ArrearsMonthTransactionResponse] = []
         total_amount = 0.0
+        # Un seul batch_id pour toutes les lignes de ce règlement :
+        # côté historique groupé, c'est bien UNE opération du trésorier.
+        arrears_batch_id = uuid.uuid4()
 
         for month_num, year_num in ordered_keys:
             amount = per_month_amounts[(month_num, year_num)]
@@ -805,6 +829,8 @@ class TreasuryService:
 
             tx = Transaction(
                 type=TransactionType.DEPOSIT,
+                kind=TransactionKind.ARREARS,
+                batch_id=arrears_batch_id,
                 amount=amount,
                 balance_after=running_balance,
                 member_id=member_uuid,
@@ -885,6 +911,250 @@ class TreasuryService:
             balance_after=running_balance,
             transactions=results,
         )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # OPÉRATIONS GROUPÉES — GET /treasury/operations
+    # ─────────────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _encode_cursor(performed_at: datetime, group_key: uuid.UUID) -> str:
+        """Encode (performed_at, group_key) en curseur opaque base64 URL-safe.
+
+        Le client n'est pas censé le parser : c'est un jeton opaque, qu'il
+        renvoie tel quel au tour suivant.
+        """
+        payload = json.dumps(
+            {"p": performed_at.isoformat(), "g": str(group_key)},
+            separators=(",", ":"),
+        )
+        return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+
+    @staticmethod
+    def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
+        """Décode un curseur. Lève ``ValidationError`` (422) si invalide.
+
+        Un curseur non base64, non JSON, mal formé, ou dont l'UUID/la date
+        ne parsent pas, est refusé — on ne renvoie jamais un 500 pour ça.
+        """
+        try:
+            raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+            data = json.loads(raw.decode("utf-8"))
+            performed_at = datetime.fromisoformat(data["p"])
+            group_key = uuid.UUID(data["g"])
+        except (binascii.Error, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+            raise ValidationError("Curseur invalide") from exc
+        return performed_at, group_key
+
+    @staticmethod
+    def _kind_filter(kind: str | None) -> list:
+        """Convertit le paramètre ``kind`` en clause SQL côté ``transactions``.
+
+        - ``None``      : aucun filtre (toutes les opérations).
+        - ``deposit``   : cotisations individuelles ET familiales.
+        - ``arrears``   : règlements d'arriérés.
+        - ``expense``   : dépenses.
+        - toute autre valeur est refusée par Pydantic avant d'arriver ici.
+        """
+        if kind is None:
+            return []
+        if kind == "deposit":
+            return [Transaction.kind.in_(("deposit", "family"))]
+        return [Transaction.kind == kind]
+
+    async def get_operations(
+        self,
+        *,
+        kind: str | None = None,
+        limit: int = 10,
+        cursor: str | None = None,
+    ) -> OperationsPage:
+        """Historique groupé de la caisse : une opération par action du trésorier.
+
+        Groupement par ``coalesce(batch_id, id)``. Tri stable
+        ``(performed_at DESC, group_key DESC)``. Pagination par curseur
+        opaque sur ce couple — un groupe ne peut être coupé entre deux
+        pages. Nombre de requêtes constant quelle que soit la taille
+        de la page (pas de N+1).
+        """
+        # Borne défensive : limit est déjà clampé côté router, mais on
+        # ne fait pas confiance à l'appelant du service.
+        limit = max(1, min(int(limit), 50))
+
+        kind_filters = self._kind_filter(kind)
+
+        group_key_col = func.coalesce(Transaction.batch_id, Transaction.id)
+
+        # ── Étape 1 : total d'opérations correspondant au filtre.
+        total_stmt = select(func.count(func.distinct(group_key_col))).where(*kind_filters)
+        total_result = await self._db.execute(total_stmt)
+        total = int(total_result.scalar_one() or 0)
+
+        # ── Étape 2 : agrégat par groupe en UNE seule requête.
+        # Chaque action du trésorier produit N lignes DU MÊME ``kind``
+        # (deposit/family/arrears/expense/init) : les balances au sein
+        # d'un groupe sont donc monotones et ``MAX(balance_after)``
+        # donne le solde après la dernière écriture. ``MIN(description)``
+        # renvoie une description représentative (toutes les lignes
+        # d'un groupe en portent une variante du même motif).
+        # PostgreSQL ne fournit ni ``min(uuid)`` ni ``max(uuid)`` : pour
+        # chaque colonne UUID (``performed_by``, ``project_id``,
+        # ``member_id``) on prend donc le premier élément de
+        # ``array_agg`` — N'IMPORTE quelle ligne du groupe convient, car
+        # ``performed_by`` et ``project_id`` sont identiques pour toutes
+        # les lignes d'une même action, et ``member_id`` ne sert
+        # qu'aux opérations individuelles (deposit, arrears). Pour une
+        # cotisation familiale, ``member_name`` est forcé à ``None`` en
+        # Python ; on expose ``member_count`` à la place.
+        agg_subq = (
+            select(
+                group_key_col.label("group_key"),
+                func.min(Transaction.performed_at).label("performed_at"),
+                func.sum(Transaction.amount).label("total_amount"),
+                func.count(Transaction.id).label("line_count"),
+                func.min(Transaction.kind).label("kind"),
+                func.array_agg(Transaction.performed_by)[1].label("performed_by"),
+                func.array_agg(Transaction.project_id)[1].label("project_id"),
+                func.min(Transaction.family_name).label("family_name"),
+                func.array_agg(Transaction.member_id)[1].label("first_member_id"),
+                func.max(Transaction.balance_after).label("balance_after"),
+                func.min(Transaction.description).label("description"),
+            )
+            .where(*kind_filters)
+            .group_by(group_key_col)
+            .subquery()
+        )
+
+        page_stmt = select(
+            agg_subq.c.group_key,
+            agg_subq.c.performed_at,
+            agg_subq.c.total_amount,
+            agg_subq.c.line_count,
+            agg_subq.c.kind,
+            agg_subq.c.performed_by,
+            agg_subq.c.project_id,
+            agg_subq.c.family_name,
+            agg_subq.c.first_member_id,
+            agg_subq.c.balance_after,
+            agg_subq.c.description,
+        )
+
+        # ── Étape 4 : curseur. (performed_at, group_key) < curseur en DESC.
+        if cursor is not None:
+            cur_perf_at, cur_key = self._decode_cursor(cursor)
+            page_stmt = page_stmt.where(
+                tuple_(agg_subq.c.performed_at, agg_subq.c.group_key) < tuple_(cur_perf_at, cur_key)
+            )
+
+        # On fetch ``limit + 1`` pour savoir s'il reste une page sans
+        # second COUNT par groupe.
+        page_stmt = page_stmt.order_by(
+            agg_subq.c.performed_at.desc(),
+            agg_subq.c.group_key.desc(),
+        ).limit(limit + 1)
+
+        page_result = await self._db.execute(page_stmt)
+        rows = page_result.all()
+
+        has_next = len(rows) > limit
+        rows = rows[:limit]
+
+        if not rows:
+            return OperationsPage(operations=[], next_cursor=None, total=total)
+
+        # ── Étape 5 : bulk-load des noms et titres via 3 requêtes constantes.
+        performer_ids = {r.performed_by for r in rows if r.performed_by is not None}
+        member_ids = {r.first_member_id for r in rows if r.first_member_id is not None}
+        project_ids = {r.project_id for r in rows if r.project_id is not None}
+        group_keys = [r.group_key for r in rows]
+
+        performers_by_id: dict[uuid.UUID, str] = {}
+        if performer_ids:
+            res = await self._db.execute(
+                select(Member.id, Member.full_name).where(Member.id.in_(performer_ids))
+            )
+            performers_by_id = {mid: name for mid, name in res.all()}
+
+        members_by_id: dict[uuid.UUID, str] = {}
+        if member_ids:
+            res = await self._db.execute(
+                select(Member.id, Member.full_name).where(Member.id.in_(member_ids))
+            )
+            members_by_id = {mid: name for mid, name in res.all()}
+
+        projects_by_id: dict[uuid.UUID, str] = {}
+        if project_ids:
+            res = await self._db.execute(
+                select(Project.id, Project.title).where(Project.id.in_(project_ids))
+            )
+            projects_by_id = {pid: title for pid, title in res.all()}
+
+        # ── Étape 6 : mois d'arriérés pour les groupes de la page (1 seule requête).
+        months_by_group: dict[uuid.UUID, list[tuple[int, int]]] = {}
+        arrears_keys = [r.group_key for r in rows if r.kind == "arrears"]
+        if arrears_keys:
+            months_stmt = (
+                select(
+                    group_key_col.label("group_key"),
+                    Contribution.contribution_month,
+                    Contribution.contribution_year,
+                )
+                .select_from(Transaction)
+                .join(Contribution, Contribution.transaction_id == Transaction.id)
+                .where(
+                    Transaction.kind == "arrears",
+                    group_key_col.in_(arrears_keys),
+                )
+            )
+            res = await self._db.execute(months_stmt)
+            for gk, month, year in res.all():
+                months_by_group.setdefault(gk, []).append((month, year))
+            # Tri ascendant stable (année puis mois).
+            for gk in months_by_group:
+                months_by_group[gk].sort(key=lambda t: (t[1], t[0]))
+
+        # ── Étape 7 : construction de la réponse.
+        operations: list[OperationResponse] = []
+        for r in rows:
+            kind_str = r.kind
+            is_family = kind_str == "family"
+            member_name: str | None = None
+            if not is_family and r.first_member_id is not None:
+                member_name = members_by_id.get(r.first_member_id)
+            member_count: int | None = int(r.line_count) if is_family else None
+            months: list[OperationMonth] | None = None
+            if kind_str == "arrears":
+                months = [
+                    OperationMonth(month=m, year=y) for m, y in months_by_group.get(r.group_key, [])
+                ]
+
+            operations.append(
+                OperationResponse(
+                    id=str(r.group_key),
+                    kind=kind_str,
+                    amount=float(r.total_amount or 0),
+                    balance_after=float(r.balance_after or 0),
+                    performed_at=r.performed_at.isoformat(),
+                    performed_by_name=performers_by_id.get(r.performed_by, "") or "",
+                    member_name=member_name,
+                    family_name=r.family_name,
+                    member_count=member_count,
+                    months=months,
+                    description=r.description,
+                    project_title=(
+                        projects_by_id.get(r.project_id) if r.project_id is not None else None
+                    ),
+                )
+            )
+
+        next_cursor: str | None = None
+        if has_next:
+            last = rows[-1]
+            next_cursor = self._encode_cursor(last.performed_at, last.group_key)
+
+        # ``group_keys`` sert à la cohérence de la page (pas d'autres usages).
+        del group_keys
+
+        return OperationsPage(operations=operations, next_cursor=next_cursor, total=total)
 
     async def get_transactions(
         self,
