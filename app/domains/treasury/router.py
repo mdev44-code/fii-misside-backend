@@ -228,6 +228,25 @@ async def list_operations(
     return success_response(data=page.model_dump())
 
 
+@router.get("/operations/{operation_id}")
+async def get_operation(
+    operation_id: str,
+    current_member=Depends(get_current_member),
+    db: AsyncSession = Depends(get_db),
+):
+    """Détail d'une opération de l'historique groupé.
+
+    Mêmes droits que ``GET /treasury/operations``.
+
+    ``operation_id`` est la clé de groupe renvoyée par la liste
+    (``coalesce(batch_id, id)``). ``operation_id`` mal formé → 422.
+    Opération inconnue → 404.
+    """
+    service = TreasuryService(db)
+    operation = await service.get_operation(operation_id)
+    return success_response(data=operation.model_dump())
+
+
 @router.get("/transactions")
 async def list_transactions(
     current_member=Depends(get_current_member),
