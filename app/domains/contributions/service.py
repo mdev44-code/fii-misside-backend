@@ -28,6 +28,8 @@ from app.domains.contributions.schemas import (
     MonthMemberDetail,
     MonthsListResponse,
     MonthSummaryResponse,
+    MyMonthEntry,
+    MyMonthsResponse,
     SetCategoryMembersRequest,
     TreasurerAddContributionRequest,
     UnclassifiedMembersResponse,
@@ -901,8 +903,6 @@ class ContributionService:
         expected_has_value = False
         paid_count = 0
 
-        # Fin du mois concerné (pour ``paid_late``).
-        end_of_month = _end_of_month_utc(year, month)
         month_mode = rows[0][0].mode if rows else "free"
 
         for due, member in rows:
@@ -911,19 +911,16 @@ class ContributionService:
                 expected_total += float(due.expected_amount)
                 expected_has_value = True
 
-            if contrib is not None and contrib.status == ContributionStatus.CONFIRMED:
-                status_str = "paid"
-                paid_amount = float(contrib.amount) if contrib.amount is not None else None
+            status_str, paid_amount, paid_late, confirmed_at = _compute_month_status(
+                contrib,
+                year=year,
+                month=month,
+                is_current=is_current,
+            )
+            if status_str == "paid":
                 if paid_amount is not None:
                     collected += paid_amount
                 paid_count += 1
-                paid_late = contrib.confirmed_at is not None and contrib.confirmed_at > end_of_month
-                confirmed_at = contrib.confirmed_at.isoformat() if contrib.confirmed_at else None
-            else:
-                paid_amount = None
-                paid_late = False
-                confirmed_at = None
-                status_str = "pending" if is_current else "unpaid"
 
             members.append(
                 MonthMemberDetail(
@@ -953,6 +950,104 @@ class ContributionService:
             collected=collected,
             expected=expected_total if expected_has_value else None,
         )
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # MES MOIS — vue personnelle du membre connecté
+    # ─────────────────────────────────────────────────────────────────────────
+
+    async def get_my_months(self, member: Member) -> MyMonthsResponse:
+        """Retourne tous les mois du membre connecté, du plus récent au plus
+        ancien, avec le statut (paid / pending / unpaid) calculé via
+        ``_compute_month_status`` — même logique que ``get_month_detail``.
+
+        Pas de N+1 : une requête pour les échéances, une pour les cotisations
+        CONFIRMED, une pour le nom de catégorie actuel.
+        """
+        await ensure_dues(self._db)
+        now = datetime.now(UTC)
+
+        # Catégorie actuelle du membre (nom seulement — null si non classé).
+        category_name: str | None = None
+        if member.category_id is not None:
+            cat_result = await self._db.execute(
+                select(ContributionCategory.name).where(
+                    ContributionCategory.id == member.category_id
+                )
+            )
+            category_name = cat_result.scalar_one_or_none()
+
+        # Toutes les échéances du membre.
+        dues_result = await self._db.execute(
+            select(ContributionDue).where(ContributionDue.member_id == member.id)
+        )
+        dues = list(dues_result.scalars().all())
+
+        # Toutes les cotisations CONFIRMED du membre (indexées par (month, year)).
+        contribs_result = await self._db.execute(
+            select(Contribution).where(
+                Contribution.member_id == member.id,
+                Contribution.status == ContributionStatus.CONFIRMED,
+            )
+        )
+        contribs_by_period: dict[tuple[int, int], Contribution] = {
+            (c.contribution_month, c.contribution_year): c for c in contribs_result.scalars().all()
+        }
+
+        current_key = (now.month, now.year)
+        entries: list[MyMonthEntry] = []
+        for due in dues:
+            is_current = (due.month, due.year) == current_key
+            contrib = contribs_by_period.get((due.month, due.year))
+            status_str, paid_amount, paid_late, _confirmed_at = _compute_month_status(
+                contrib,
+                year=due.year,
+                month=due.month,
+                is_current=is_current,
+            )
+            entries.append(
+                MyMonthEntry(
+                    month=due.month,
+                    year=due.year,
+                    mode=due.mode,
+                    expected_amount=(
+                        float(due.expected_amount) if due.expected_amount is not None else None
+                    ),
+                    paid_amount=paid_amount,
+                    status=status_str,
+                    paid_late=paid_late,
+                    is_current=is_current,
+                )
+            )
+
+        entries.sort(key=lambda e: _month_index(e.year, e.month), reverse=True)
+        return MyMonthsResponse(category_name=category_name, months=entries)
+
+
+def _compute_month_status(
+    contrib: Contribution | None,
+    *,
+    year: int,
+    month: int,
+    is_current: bool,
+) -> tuple[str, float | None, bool, str | None]:
+    """Logique de statut d'un mois pour un membre donné.
+
+    Mutualisée entre ``get_month_detail`` (vue trésorier) et
+    ``get_my_months`` (vue personnelle du membre).
+
+    Renvoie ``(status, paid_amount, paid_late, confirmed_at_iso)`` :
+      - ``status`` : ``paid`` si cotisation CONFIRMED, sinon ``pending``
+        pour le mois en cours et ``unpaid`` pour un mois passé ;
+      - ``paid_late`` : vrai uniquement si la confirmation est postérieure
+        à la fin du mois concerné.
+    """
+    if contrib is not None and contrib.status == ContributionStatus.CONFIRMED:
+        end_of_month = _end_of_month_utc(year, month)
+        paid_amount = float(contrib.amount) if contrib.amount is not None else None
+        paid_late = contrib.confirmed_at is not None and contrib.confirmed_at > end_of_month
+        confirmed_at = contrib.confirmed_at.isoformat() if contrib.confirmed_at else None
+        return "paid", paid_amount, paid_late, confirmed_at
+    return ("pending" if is_current else "unpaid"), None, False, None
 
 
 def _end_of_month_utc(year: int, month: int) -> datetime:

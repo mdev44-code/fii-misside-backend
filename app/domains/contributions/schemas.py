@@ -288,6 +288,35 @@ class MonthDetailResponse(BaseModel):
     expected: float | None
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# MES MOIS — vue personnelle du membre connecté
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class MyMonthEntry(BaseModel):
+    """Un mois dans la vue personnelle ``GET /contributions/me/months``.
+
+    - ``status`` : ``paid`` si cotisation CONFIRMED, sinon ``pending`` pour
+      le mois en cours et ``unpaid`` pour un mois passé.
+    - ``paid_late`` : vrai uniquement si la confirmation est postérieure à
+      la fin du mois concerné.
+    """
+
+    month: int
+    year: int
+    mode: str  # free | fixed
+    expected_amount: float | None
+    paid_amount: float | None
+    status: str  # paid | pending | unpaid
+    paid_late: bool
+    is_current: bool
+
+
+class MyMonthsResponse(BaseModel):
+    category_name: str | None
+    months: list[MyMonthEntry]
+
+
 class ContributionResponse(BaseModel):
     id: str
     member_id: str
