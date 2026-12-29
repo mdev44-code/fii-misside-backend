@@ -493,9 +493,12 @@ async def test_record_arrears_fixed_mode_uses_due_amount(monkeypatch) -> None:
         _due(member_id=member.id, month=2, year=2026, mode="fixed", expected_amount=5_000.0),
     ]
 
+    # Validation « N plus anciennes » : member_fixed_debts →
+    # rows_all (paid_result, vide) + scalars_all (dues).
     db = _QueueSession(
         scalars=[member, _settings(mode="fixed", fixed_amount=5_000.0), balance],
-        scalars_all=[dues, []],
+        scalars_all=[dues, [], dues],
+        rows_all=[[]],
     )
     svc = TreasuryService(db)
 

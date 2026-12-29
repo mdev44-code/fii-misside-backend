@@ -650,16 +650,41 @@ class ContributionService:
         return self._category_to_response(cat_full)
 
     async def delete_category(self, category_id: str) -> None:
+        """Supprime une catégorie.
+
+        Seuls les membres **actifs** bloquent la suppression. Les membres
+        inactifs, suspendus ou en attente sont détachés automatiquement
+        (``category_id = NULL``) juste avant la suppression : ils ne
+        génèrent plus de cotisation et ne valent pas la peine de garder
+        la catégorie en vie. La FK ``ondelete='RESTRICT'`` empêche alors
+        toute suppression accidentelle tant qu'un actif reste rattaché.
+        """
         cat = await self._get_category_or_404(category_id)
-        count_result = await self._db.execute(
-            select(func.count(Member.id)).where(Member.category_id == cat.id)
+
+        active_count_result = await self._db.execute(
+            select(func.count(Member.id)).where(
+                Member.category_id == cat.id,
+                Member.status == MemberStatus.ACTIVE,
+            )
         )
-        count = count_result.scalar_one() or 0
-        if count > 0:
+        active_count = active_count_result.scalar_one() or 0
+        if active_count > 0:
             raise ConflictError(
                 "Impossible de supprimer cette catégorie : "
-                f"{count} membre(s) y sont encore rattaché(s)."
+                f"{active_count} membre(s) actif(s) y sont encore rattaché(s)."
             )
+
+        # Détache les membres non-actifs restants pour libérer la FK.
+        inactive_members_result = await self._db.execute(
+            select(Member).where(
+                Member.category_id == cat.id,
+                Member.status != MemberStatus.ACTIVE,
+            )
+        )
+        for m in inactive_members_result.scalars().all():
+            m.category_id = None
+        await self._db.flush()
+
         await self._db.delete(cat)
         await self._db.flush()
 

@@ -819,6 +819,38 @@ class TreasuryService:
             if existing and existing.status == ContributionStatus.CONFIRMED:
                 raise ConflictError(f"{member.full_name} a déjà cotisé pour {key[0]:02d}/{key[1]}.")
 
+        # Les mois FIXE demandés doivent être exactement les N plus
+        # anciennes dettes FIXE (pas de saut). Les mois free restent
+        # réglables librement et n'imposent aucun ordre.
+        requested_fixed_keys = {k for k, m in per_month_mode.items() if m == "fixed"}
+        if requested_fixed_keys:
+            all_fixed_debts = await member_fixed_debts(self._db, member_id=member_uuid)
+            # Déjà triées de la plus ancienne à la plus récente.
+            debt_keys_ordered = [(d.month, d.year) for d in all_fixed_debts]
+            n = len(requested_fixed_keys)
+            expected_prefix = set(debt_keys_ordered[:n])
+            if requested_fixed_keys != expected_prefix:
+                # Pour l'utilisateur : lister toutes les dettes strictement
+                # plus anciennes que la plus ancienne demande qui ne sont
+                # pas dans la liste — c'est ce qui bloque le règlement.
+                newest_requested_idx = max(
+                    self._month_index(y, m) for m, y in requested_fixed_keys
+                )
+                missing = [
+                    k
+                    for k in debt_keys_ordered
+                    if self._month_index(k[1], k[0]) <= newest_requested_idx
+                    and k not in requested_fixed_keys
+                ]
+                if not missing:
+                    # Cas rare : les montants demandés sautent mais ne sont pas
+                    # les plus anciens — on cite au moins la plus ancienne.
+                    missing = debt_keys_ordered[:n]
+                raise BusinessRuleError(
+                    "Réglez d'abord les mois d'arriérés les plus anciens : "
+                    + ", ".join(f"{m:02d}/{y}" for m, y in missing)
+                )
+
         # Si include_current, toutes les dettes FIXE DOIVENT être présentes.
         current_due: ContributionDue | None = dues_by_key.get((now.month, now.year))
         current_contrib: Contribution | None = contribs_by_key.get((now.month, now.year))

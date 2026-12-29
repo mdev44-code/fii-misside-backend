@@ -70,25 +70,25 @@ def _from_index(idx: int) -> tuple[int, int]:
 def _member_start(member: Member) -> datetime | None:
     """Début effectif de cotisation d'un membre.
 
-    Renvoie le plus récent entre :
-      - ``last_activated_at`` (horodatage de la dernière réactivation ;
-        ``None`` tant que le membre n'a jamais été désactivé) ;
-      - ``joined_at`` (finalisation de l'inscription) ;
-      - ``created_at`` (fallback historique).
+    Priorité stricte (le premier non-null gagne) :
+      1. ``last_activated_at`` — horodatage de la dernière réactivation ;
+         posé seulement lors d'un passage ``non-actif → active``. S'il est
+         défini, le membre a été réactivé et c'est ce tampon qui compte,
+         pour sauter la période d'inactivité.
+      2. ``joined_at`` — finalisation de l'inscription.
+      3. ``created_at`` — fallback historique si l'invitation n'a jamais
+         été finalisée.
 
-    Un membre réactivé a ``last_activated_at`` postérieur à sa période
-    d'inactivité ; en prenant le maximum, le rattrapage des échéances
-    saute cette période sans avoir besoin de la reconstruire.
+    On ne combine PAS ces trois champs via ``max`` : ``created_at`` est
+    rempli par PostgreSQL à l'instant réel d'insertion (``func.now()``)
+    et pollerait le résultat quand le membre a été inséré bien après son
+    ``joined_at`` réel, ou en tests sous horloge gelée.
     """
-    candidates = [
-        getattr(member, "last_activated_at", None),
-        member.joined_at,
-        getattr(member, "created_at", None),
-    ]
-    non_null = [c for c in candidates if c is not None]
-    if not non_null:
-        return None
-    return max(non_null)
+    if member.last_activated_at is not None:
+        return member.last_activated_at
+    if member.joined_at is not None:
+        return member.joined_at
+    return getattr(member, "created_at", None)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -137,6 +137,11 @@ async def ensure_dues(db: AsyncSession) -> None:
     # 3) Dernier mois généré GLOBALEMENT (toute la table).
     #    Le rattrapage part de ce mois + 1, quel que soit le membre.
     #    Si la table est vide, on part du mois d'initialisation caisse.
+    #    Important : on borne par le mois courant (``current_idx``). Sans
+    #    cette borne, dès qu'une échéance existe pour le mois courant
+    #    (``dernier + 1 > current``), aucun membre ne recevrait le mois
+    #    en cours — notamment un nouveau membre arrivé après la 1re
+    #    génération, ou un membre réactivé dans le mois.
     latest_global_row = await db.execute(
         select(ContributionDue.year, ContributionDue.month)
         .order_by(ContributionDue.year.desc(), ContributionDue.month.desc())
@@ -147,6 +152,7 @@ async def ensure_dues(db: AsyncSession) -> None:
         global_start_idx = _month_index(treasury_initialized_at.year, treasury_initialized_at.month)
     else:
         global_start_idx = _month_index(row.year, row.month) + 1
+    global_start_idx = min(global_start_idx, current_idx)
 
     rows_to_insert: list[dict] = []
     for member, category in active_rows:

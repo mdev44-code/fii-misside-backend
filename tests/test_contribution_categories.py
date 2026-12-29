@@ -358,7 +358,11 @@ async def test_record_arrears_orders_from_oldest(monkeypatch) -> None:
 
     db = _QueueSession(
         scalars=[member, _settings(mode="fixed", fixed_amount=5_000.0), balance],
-        scalars_all=[dues, []],
+        # record_arrears : dues (initial), contribs. Puis member_fixed_debts
+        # (validation « N plus anciennes ») : contribs (rows_all), dues
+        # (scalars_all = toutes les dettes fixes ordonnées).
+        scalars_all=[dues, [], dues],
+        rows_all=[[]],
     )
     svc = TreasuryService(db)
     response = await svc.record_arrears(
@@ -407,13 +411,16 @@ async def test_include_current_accepted_when_all_debts_included(monkeypatch) -> 
     ]
     debts_dues = [d for d in dues if d.month in (1, 2)]
 
-    # scalars_all pile : dues (record_arrears), contribs (record_arrears),
-    # dues (member_fixed_debts, branche include_current).
-    # rows_all pile : paid_result dans member_fixed_debts (vide).
+    # scalars_all pile :
+    #   - dues (record_arrears)
+    #   - contribs (record_arrears)
+    #   - dues (member_fixed_debts pour la validation « N plus anciennes »)
+    #   - dues (member_fixed_debts pour la branche include_current)
+    # rows_all pile : paid_result × 2 (member_fixed_debts × 2, vides).
     db = _QueueSession(
         scalars=[member, _settings(mode="fixed", fixed_amount=5_000.0), balance],
-        scalars_all=[dues, [], debts_dues],
-        rows_all=[[]],
+        scalars_all=[dues, [], debts_dues, debts_dues],
+        rows_all=[[], []],
     )
     svc = TreasuryService(db)
 
@@ -443,10 +450,16 @@ async def test_include_current_accepted_when_all_debts_included(monkeypatch) -> 
 
 
 async def test_include_current_refused_when_debts_missing(monkeypatch) -> None:
-    """include_current=true + une dette non listée → refus total."""
+    """include_current=true + une dette non listée → refus total.
+
+    Le membre a trois dettes (jan/fév/mar). On ne demande que la plus
+    ancienne (jan) — c'est un préfixe valide pour la règle « N plus
+    anciennes », donc cette validation PASSE. En revanche
+    ``include_current=True`` exige TOUTES les dettes, ce qui refuse.
+    """
     _freeze_now(
         monkeypatch,
-        datetime(2026, 4, 10, tzinfo=UTC),
+        datetime(2026, 5, 10, tzinfo=UTC),
         modules=("treasury",),
     )
     category = _category()
@@ -460,14 +473,17 @@ async def test_include_current_refused_when_debts_missing(monkeypatch) -> None:
             expected_amount=5_000.0,
             category_id=category.id,
         )
-        for m in (1, 2, 4)
+        for m in (1, 2, 3, 5)
     ]
-    debts_dues = [d for d in dues if d.month in (1, 2)]
+    debts_dues = [d for d in dues if d.month in (1, 2, 3)]
 
+    # scalars_all : dues (record_arrears), contribs (record_arrears),
+    # dues (N-plus-anciennes), dues (include_current).
+    # rows_all : 2 paid_result vides (member_fixed_debts × 2).
     db = _QueueSession(
         scalars=[member, _settings(mode="fixed", fixed_amount=5_000.0), balance],
-        scalars_all=[dues, [], debts_dues],
-        rows_all=[[]],
+        scalars_all=[dues, [], debts_dues, debts_dues],
+        rows_all=[[], []],
     )
     svc = TreasuryService(db)
 
@@ -476,8 +492,8 @@ async def test_include_current_refused_when_debts_missing(monkeypatch) -> None:
             data=ArrearsPaymentRequest(
                 member_id=str(member.id),
                 months=[
-                    # Il manque janvier.
-                    ArrearsMonthPayment(month=2, year=2026),
+                    # Préfixe valide (la plus ancienne), mais manque fév/mar.
+                    ArrearsMonthPayment(month=1, year=2026),
                 ],
                 include_current=True,
             ),
