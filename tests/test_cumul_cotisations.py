@@ -49,7 +49,6 @@ from app.infrastructure.database.models import (
 from app.shared.enums import ContributionStatus, MemberStatus, Role
 from app.shared.exceptions import BusinessRuleError, ConflictError, NotFoundError
 
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Fabriques
 # ─────────────────────────────────────────────────────────────────────────────
@@ -754,7 +753,6 @@ async def test_balance_equals_initial_plus_sum_of_transactions(monkeypatch) -> N
     family = _family()
     m1 = _member(name="M1", phone="+221770000030")
     m2 = _member(name="M2", phone="+221770000031")
-    m3 = _member(name="M3", phone="+221770000032")
     fm1 = _family_member(family.id, m1)
     fm2 = _family_member(family.id, m2)
     balance = _initialized_balance(amount=10_000.0)
@@ -785,13 +783,9 @@ async def test_balance_equals_initial_plus_sum_of_transactions(monkeypatch) -> N
     sum_transactions = sum(float(t.amount) for t in txs)
 
     # Cohérence : solde final = solde initial + somme des mouvements.
-    assert round(float(balance.balance), 2) == round(
-        10_000.0 + sum_transactions, 2
-    )
+    assert round(float(balance.balance), 2) == round(10_000.0 + sum_transactions, 2)
     # Et chaque balance_after reflète l'état cumulé.
-    assert round(float(txs[-1].balance_after), 2) == round(
-        float(balance.balance), 2
-    )
+    assert round(float(txs[-1].balance_after), 2) == round(float(balance.balance), 2)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -843,8 +837,7 @@ async def test_deposit_locks_balance_before_reading_contributions(monkeypatch) -
     lock_idx = _for_update_index(db)
     contrib_idx = _first_contribution_read_index(db)
     assert lock_idx < contrib_idx, (
-        f"FOR UPDATE (#{lock_idx}) doit précéder la lecture contributions "
-        f"(#{contrib_idx})"
+        f"FOR UPDATE (#{lock_idx}) doit précéder la lecture contributions (#{contrib_idx})"
     )
 
 
@@ -866,8 +859,7 @@ async def test_add_contribution_by_treasurer_locks_before_reading_contrib() -> N
     lock_idx = _for_update_index(db)
     contrib_idx = _first_contribution_read_index(db)
     assert lock_idx < contrib_idx, (
-        f"FOR UPDATE (#{lock_idx}) doit précéder la lecture contributions "
-        f"(#{contrib_idx})"
+        f"FOR UPDATE (#{lock_idx}) doit précéder la lecture contributions (#{contrib_idx})"
     )
 
 
@@ -905,6 +897,5 @@ async def test_add_family_contribution_locks_before_reading_contribs(monkeypatch
     lock_idx = _for_update_index(db)
     contrib_idx = _first_contribution_read_index(db)
     assert lock_idx < contrib_idx, (
-        f"FOR UPDATE (#{lock_idx}) doit précéder la lecture contributions "
-        f"(#{contrib_idx})"
+        f"FOR UPDATE (#{lock_idx}) doit précéder la lecture contributions (#{contrib_idx})"
     )

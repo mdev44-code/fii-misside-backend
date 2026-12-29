@@ -30,6 +30,13 @@ class DeclareContributionRequest(BaseModel):
 
 
 class UpdateAssociationSettingsRequest(BaseModel):
+    """Modification du mode de cotisation.
+
+    ``fixed_amount`` est désormais piloté par les catégories et les
+    échéances. Le champ reste accepté dans la requête pour ne pas
+    casser l'ancien frontend, mais sa valeur est ignorée côté serveur.
+    """
+
     contribution_mode: str
     fixed_amount: float | None = None
 
@@ -41,8 +48,6 @@ class UpdateAssociationSettingsRequest(BaseModel):
         return _require_finite(v, "Le montant fixe")
 
     def model_post_init(self, __context) -> None:
-        if self.contribution_mode == "fixed" and not self.fixed_amount:
-            raise ValueError("Le montant fixe est obligatoire en mode 'fixed'")
         if self.contribution_mode not in {"free", "fixed"}:
             raise ValueError("Mode invalide. Valeurs acceptées : 'free' ou 'fixed'")
 
@@ -134,6 +139,153 @@ class AssociationSettingsResponse(BaseModel):
     currency: str
     updated_at: str | None
     updated_by_name: str | None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CATÉGORIES
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class CategoryMemberSummary(BaseModel):
+    """Représentation d'un membre dans la liste des catégories."""
+
+    member_id: str
+    full_name: str
+    phone_number: str
+
+
+class CategoryResponse(BaseModel):
+    id: str
+    name: str
+    amount: float
+    members: list[CategoryMemberSummary]
+    created_at: str
+    updated_at: str
+
+
+class CreateCategoryRequest(BaseModel):
+    name: str
+    amount: float
+
+    @field_validator("name")
+    @classmethod
+    def name_not_empty(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("Le nom de la catégorie est obligatoire")
+        if len(v) > 100:
+            raise ValueError("Le nom ne doit pas dépasser 100 caractères")
+        return v
+
+    @field_validator("amount")
+    @classmethod
+    def amount_positive(cls, v: float) -> float:
+        v = _require_finite(v, "Le montant")
+        if v <= 0:
+            raise ValueError("Le montant doit être supérieur à 0")
+        return v
+
+
+class UpdateCategoryRequest(BaseModel):
+    name: str | None = None
+    amount: float | None = None
+
+    @field_validator("name")
+    @classmethod
+    def name_not_empty(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            raise ValueError("Le nom de la catégorie est obligatoire")
+        if len(v) > 100:
+            raise ValueError("Le nom ne doit pas dépasser 100 caractères")
+        return v
+
+    @field_validator("amount")
+    @classmethod
+    def amount_positive(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
+        v = _require_finite(v, "Le montant")
+        if v <= 0:
+            raise ValueError("Le montant doit être supérieur à 0")
+        return v
+
+
+class SetCategoryMembersRequest(BaseModel):
+    """Déplace les membres cités vers la catégorie (les enlève de leur
+    catégorie précédente). Les membres non cités ne sont pas touchés."""
+
+    member_ids: list[str]
+
+    @field_validator("member_ids")
+    @classmethod
+    def not_empty(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("Au moins un membre est requis")
+        return v
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MEMBRES NON CLASSÉS
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class UnclassifiedMembersResponse(BaseModel):
+    members: list[CategoryMemberSummary]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MOIS DE COTISATION
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class MonthSummaryResponse(BaseModel):
+    """Résumé d'un mois dans la liste ``GET /contributions/months``.
+
+    - ``expected`` est null en mode free ou quand le mois en question
+      est un mois free (ex. mois antérieur à ``fixed_mode_started_at``).
+    """
+
+    month: int
+    year: int
+    paid_count: int
+    total_count: int
+    collected: float
+    expected: float | None
+    is_current: bool
+
+
+class MonthsListResponse(BaseModel):
+    months: list[MonthSummaryResponse]
+
+
+class MonthMemberDetail(BaseModel):
+    """Détail d'un membre pour un mois donné."""
+
+    member_id: str
+    full_name: str
+    phone_number: str
+    category_id: str | None
+    category_name: str | None
+    expected_amount: float | None
+    paid_amount: float | None
+    status: str  # paid | pending | unpaid
+    paid_late: bool
+    confirmed_at: str | None
+
+
+class MonthDetailResponse(BaseModel):
+    month: int
+    year: int
+    mode: str  # free | fixed (mode du mois)
+    is_current: bool
+    members: list[MonthMemberDetail]
+    paid_count: int
+    total_count: int
+    collected: float
+    expected: float | None
 
 
 class ContributionResponse(BaseModel):

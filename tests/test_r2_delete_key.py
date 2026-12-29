@@ -28,9 +28,7 @@ def configured_bucket(monkeypatch):
     """Fixture générique : fixe bucket, région, endpoint, public URL."""
     monkeypatch.setattr(s3_module.settings, "aws_s3_bucket_name", "fii-bucket")
     monkeypatch.setattr(s3_module.settings, "aws_s3_region", "auto")
-    monkeypatch.setattr(
-        s3_module.settings, "aws_s3_endpoint_url", "https://r2.example.com"
-    )
+    monkeypatch.setattr(s3_module.settings, "aws_s3_endpoint_url", "https://r2.example.com")
     monkeypatch.setattr(s3_module.settings, "aws_s3_public_url", None)
 
 
@@ -61,12 +59,8 @@ def test_extracts_key_from_endpoint_style_url(configured_bucket) -> None:
 
 def test_extracts_key_from_custom_public_domain(monkeypatch) -> None:
     monkeypatch.setattr(s3_module.settings, "aws_s3_bucket_name", "fii-bucket")
-    monkeypatch.setattr(
-        s3_module.settings, "aws_s3_endpoint_url", "https://r2.example.com"
-    )
-    monkeypatch.setattr(
-        s3_module.settings, "aws_s3_public_url", "https://cdn.monasso.sn"
-    )
+    monkeypatch.setattr(s3_module.settings, "aws_s3_endpoint_url", "https://r2.example.com")
+    monkeypatch.setattr(s3_module.settings, "aws_s3_public_url", "https://cdn.monasso.sn")
 
     url = "https://cdn.monasso.sn/profiles/abc/xyz.png"
     assert s3_module._extract_s3_key(url) == "profiles/abc/xyz.png"
@@ -74,9 +68,7 @@ def test_extracts_key_from_custom_public_domain(monkeypatch) -> None:
 
 def test_custom_public_domain_with_trailing_slash(monkeypatch) -> None:
     monkeypatch.setattr(s3_module.settings, "aws_s3_bucket_name", "fii-bucket")
-    monkeypatch.setattr(
-        s3_module.settings, "aws_s3_public_url", "https://cdn.monasso.sn/"
-    )
+    monkeypatch.setattr(s3_module.settings, "aws_s3_public_url", "https://cdn.monasso.sn/")
     url = "https://cdn.monasso.sn/archives/video/1.mp4"
     assert s3_module._extract_s3_key(url) == "archives/video/1.mp4"
 
@@ -96,9 +88,7 @@ class _BoomClient:
         )
 
 
-async def test_delete_profile_picture_logs_failure(
-    configured_bucket, monkeypatch, caplog
-) -> None:
+async def test_delete_profile_picture_logs_failure(configured_bucket, monkeypatch, caplog) -> None:
     monkeypatch.setattr(s3_module, "_get_s3_client", lambda: _BoomClient())
 
     with caplog.at_level(logging.WARNING, logger="app.infrastructure.storage.s3"):
@@ -107,25 +97,19 @@ async def test_delete_profile_picture_logs_failure(
         )
 
     assert any(
-        "delete_profile_picture" in rec.message
-        and "AccessDenied" in rec.message
+        "delete_profile_picture" in rec.message and "AccessDenied" in rec.message
         for rec in caplog.records
     )
 
 
-async def test_delete_archive_logs_failure(
-    configured_bucket, monkeypatch, caplog
-) -> None:
+async def test_delete_archive_logs_failure(configured_bucket, monkeypatch, caplog) -> None:
     monkeypatch.setattr(s3_module, "_get_s3_client", lambda: _BoomClient())
 
     with caplog.at_level(logging.WARNING, logger="app.infrastructure.storage.s3"):
-        await s3_module.delete_archive(
-            "https://r2.example.com/fii-bucket/archives/image/1.jpg"
-        )
+        await s3_module.delete_archive("https://r2.example.com/fii-bucket/archives/image/1.jpg")
 
     assert any(
-        "delete_archive" in rec.message and "AccessDenied" in rec.message
-        for rec in caplog.records
+        "delete_archive" in rec.message and "AccessDenied" in rec.message for rec in caplog.records
     )
 
 

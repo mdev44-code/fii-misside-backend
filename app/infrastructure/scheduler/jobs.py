@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.domains.contributions.dues import ensure_dues_from_sql
 from app.domains.notifications.service import NotificationService
 from app.infrastructure.database.models import AssociationSettings, BroadcastNotification
 from app.infrastructure.database.session import AsyncSessionLocal
@@ -101,7 +102,7 @@ async def send_contribution_reminder_broadcast() -> None:
                 )
                 return
 
-            # Charge le montant fixe si applicable
+            # Charge le montant fixe si applicable (indicatif seulement).
             settings_result = await db.execute(select(AssociationSettings))
             asso_settings = settings_result.scalar_one_or_none()
 
@@ -124,6 +125,23 @@ async def send_contribution_reminder_broadcast() -> None:
         except Exception as e:
             await db.rollback()
             print(f"❌ Erreur dans le job de rappel : {e}")
+
+
+async def run_ensure_dues() -> None:
+    """Génère les échéances mensuelles manquantes.
+
+    Exécuté le 1er de chaque mois à 00h05 (Africa/Dakar). Idempotent :
+    deux passages le même jour ne créent pas de doublon.
+    """
+    print("⏰ Génération des échéances mensuelles…")
+    async with AsyncSessionLocal() as db:
+        try:
+            await ensure_dues_from_sql(db)
+            await db.commit()
+            print("✅ Échéances mensuelles à jour")
+        except Exception as e:
+            await db.rollback()
+            print(f"❌ Erreur dans le job d'échéances : {e}")
 
 
 def start_scheduler() -> None:
@@ -150,12 +168,22 @@ def start_scheduler() -> None:
         misfire_grace_time=3600,
     )
 
+    _scheduler.add_job(
+        func=run_ensure_dues,
+        trigger=CronTrigger(day=1, hour=0, minute=5),
+        id="ensure_dues_monthly",
+        name="Génération des échéances mensuelles (1er à 00h05)",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+
     _scheduler.start()
     print(
         f"⏰ Scheduler démarré — "
         f"rappel cotisation broadcast à {settings.contribution_reminder_hour}h00 "
         f"(jours {settings.contribution_reminder_start_day}"
-        f"–{settings.contribution_reminder_end_day} de chaque mois)"
+        f"–{settings.contribution_reminder_end_day} de chaque mois) ; "
+        f"génération des échéances le 1er à 00h05"
     )
 
 

@@ -253,9 +253,24 @@ async def test_arrears_lines_share_same_batch_id(monkeypatch) -> None:
     member.created_at = datetime(2025, 12, 1, tzinfo=UTC)
     balance = _initialized_balance(amount=0.0)
 
+    from app.infrastructure.database.models import ContributionDue
+
+    def _due(m: int, y: int) -> ContributionDue:
+        d = ContributionDue(
+            member_id=member.id,
+            month=m,
+            year=y,
+            mode="free",
+        )
+        d.expected_amount = None
+        d.category_id = None
+        d.category_name = None
+        return d
+
     db = _QueueSession(
         scalars=[member, _settings(mode="free"), balance],
-        scalars_all=[[]],
+        # dues then contribs : les deux listes lues par ``record_arrears``.
+        scalars_all=[[_due(1, 2026), _due(2, 2026), _due(3, 2026)], []],
     )
     svc = TreasuryService(db)
 
@@ -676,9 +691,7 @@ async def test_get_operations_query_count_is_bounded() -> None:
     await svc.get_operations(limit=10)
     # 1 (total) + 1 (page) + 1 (performer names) + 1 (member names) +
     # 0 (aucun projet) + 1 (arrears months) = 5.
-    assert len(db.executed) == 5, (
-        f"Attendu 5 requêtes, obtenu {len(db.executed)} (indice de N+1)"
-    )
+    assert len(db.executed) == 5, f"Attendu 5 requêtes, obtenu {len(db.executed)} (indice de N+1)"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

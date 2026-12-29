@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.domains.contributions.dues import ensure_dues, member_fixed_debts
 from app.domains.families.schemas import (
     AddFamilyMembersRequest,
     CreateFamilyRequest,
@@ -20,6 +21,7 @@ from app.domains.treasury.service import require_initialized_balance
 from app.infrastructure.database.models import (
     AssociationSettings,
     Contribution,
+    ContributionDue,
     Family,
     FamilyMember,
     Member,
@@ -174,7 +176,7 @@ class FamilyService:
     # COTISATION FAMILIALE
     # ─────────────────────────────────────────────────────────────────────────
 
-    async def add_family_contribution(
+    async def add_family_contribution(  # noqa: C901
         self,
         data: FamilyContributionRequest,
         treasurer: Member,
@@ -197,6 +199,7 @@ class FamilyService:
           5. Met à jour la caisse (un seul total_amount ajouté)
           6. Envoie une notification broadcast spécifique famille
         """
+        await ensure_dues(self._db)
         now = datetime.now(UTC)
         # Mois/année serveur — on IGNORE ce que le client a envoyé.
         month = now.month
@@ -270,26 +273,79 @@ class FamilyService:
 
         eligible_count = len(eligible_members)
 
-        # ── 4. Répartition exacte (en centimes) pour que la somme des
-        # transactions soit strictement égale à ``total_amount``.
-        total_cents = round(data.total_amount * 100)
-        base_cents, remainder = divmod(total_cents, eligible_count)
-        per_member_cents = [base_cents + (1 if i < remainder else 0) for i in range(eligible_count)]
-        per_member_amounts = [c / 100.0 for c in per_member_cents]
-
-        # ── 5. Charge les paramètres de l'association ───────────────────────
+        # ── 4. Charge les paramètres de l'association ───────────────────────
         settings_result = await self._db.execute(select(AssociationSettings))
-        settings = settings_result.scalar_one_or_none()
-        if not settings:
+        asso_settings = settings_result.scalar_one_or_none()
+        if not asso_settings:
             raise BusinessRuleError(
                 "Les paramètres de l'association ne sont pas configurés. "
                 "Contactez l'administrateur."
             )
+        contribution_mode = asso_settings.contribution_mode
 
-        contribution_mode = settings.contribution_mode
-        expected_amount: float | None = None
-        if contribution_mode == "fixed" and settings.fixed_amount:
-            expected_amount = float(settings.fixed_amount)
+        # ── 5. Mode fixe : contrôle qualité préalable + calcul des montants.
+        #    - un membre sans catégorie OU avec une dette fixe → refus
+        #      tout-ou-rien en nommant le membre ;
+        #    - montant par membre = montant de son échéance du mois en cours ;
+        #    - total_amount optionnel ; s'il est fourni et différent de la
+        #      somme calculée → refus.
+        current_dues_result = await self._db.execute(
+            select(ContributionDue).where(
+                ContributionDue.member_id.in_([m.id for m in eligible_members]),
+                ContributionDue.month == month,
+                ContributionDue.year == year,
+            )
+        )
+        current_dues_map: dict = {d.member_id: d for d in current_dues_result.scalars().all()}
+
+        if contribution_mode == "fixed":
+            # Membres sans catégorie → refus.
+            for m in eligible_members:
+                if m.category_id is None:
+                    raise BusinessRuleError(
+                        f"{m.full_name} n'a pas de catégorie : "
+                        "classez-le avant d'enregistrer la cotisation familiale."
+                    )
+            # Membres avec dettes fixes → refus.
+            for m in eligible_members:
+                debts = await member_fixed_debts(self._db, member_id=m.id)
+                if debts:
+                    debt_desc = ", ".join(f"{d.month:02d}/{d.year}" for d in debts)
+                    raise BusinessRuleError(
+                        f"{m.full_name} a des arriérés à régler avant la cotisation "
+                        f"familiale : {debt_desc}."
+                    )
+
+            per_member_amounts = []
+            for m in eligible_members:
+                due = current_dues_map.get(m.id)
+                if due is None or due.expected_amount is None:
+                    raise BusinessRuleError(
+                        f"Aucun montant attendu pour {m.full_name} ce mois ({month:02d}/{year})."
+                    )
+                per_member_amounts.append(float(due.expected_amount))
+
+            computed_total = round(sum(per_member_amounts), 2)
+            if data.total_amount is not None:
+                if round(float(data.total_amount), 2) != computed_total:
+                    raise BusinessRuleError(
+                        "Le montant total envoyé ne correspond pas à la somme des "
+                        f"catégories ({computed_total:,.0f} FCFA attendu)."
+                    )
+            total_amount_effective = computed_total
+        else:
+            # Mode libre : total_amount obligatoire, réparti équitablement.
+            if data.total_amount is None:
+                raise BusinessRuleError(
+                    "Le montant total est obligatoire en mode de cotisation libre."
+                )
+            total_cents = round(float(data.total_amount) * 100)
+            base_cents, remainder = divmod(total_cents, eligible_count)
+            per_member_cents = [
+                base_cents + (1 if i < remainder else 0) for i in range(eligible_count)
+            ]
+            per_member_amounts = [c / 100.0 for c in per_member_cents]
+            total_amount_effective = float(data.total_amount)
 
         running_balance = float(treasury.balance)
 
@@ -320,12 +376,23 @@ class FamilyService:
             self._db.add(tx)
             await self._db.flush()
 
+            due_for_member = current_dues_map.get(member.id)
+            per_member_expected: float | None = (
+                float(due_for_member.expected_amount)
+                if (
+                    due_for_member is not None
+                    and due_for_member.expected_amount is not None
+                    and contribution_mode == "fixed"
+                )
+                else None
+            )
+
             existing = contribs_by_member.get(member.id)
             if existing is not None:
                 existing.status = ContributionStatus.CONFIRMED
                 existing.transaction_id = tx.id
                 existing.amount = amount
-                existing.expected_amount = expected_amount
+                existing.expected_amount = per_member_expected
                 existing.contribution_mode = contribution_mode
                 existing.confirmed_at = now
                 existing.recorded_at = now
@@ -338,7 +405,7 @@ class FamilyService:
                     contribution_year=year,
                     status=ContributionStatus.CONFIRMED,
                     amount=amount,
-                    expected_amount=expected_amount,
+                    expected_amount=per_member_expected,
                     contribution_mode=contribution_mode,
                     declared_at=now,
                     confirmed_at=now,
@@ -365,20 +432,20 @@ class FamilyService:
 
         # Montant moyen à afficher (purement indicatif ; la somme exacte
         # est déjà dans ``contributions[].amount``).
-        amount_per_member = round(data.total_amount / eligible_count, 2)
+        amount_per_member = round(total_amount_effective / eligible_count, 2)
 
         # ── 8. Notification broadcast spécifique famille ───────────────────
         notification_service = NotificationService(self._db)
         await notification_service.send_family_contribution_broadcast(
             family_name=family.name,
-            total_amount=data.total_amount,
+            total_amount=total_amount_effective,
             triggered_by_id=str(treasurer.id),
         )
 
         return FamilyContributionResponse(
             family_id=str(family.id),
             family_name=family.name,
-            total_amount=data.total_amount,
+            total_amount=total_amount_effective,
             amount_per_member=amount_per_member,
             member_count=eligible_count,
             contribution_month=month,
@@ -386,7 +453,8 @@ class FamilyService:
             contributions=contribution_results,
             message=(
                 f"Cotisation de la famille '{family.name}' enregistrée : "
-                f"{data.total_amount:,.0f} FCFA répartis entre {eligible_count} membre(s) "
+                f"{total_amount_effective:,.0f} FCFA répartis entre "
+                f"{eligible_count} membre(s) "
                 f"(≈ {amount_per_member:,.0f} FCFA chacun) pour {month:02d}/{year}."
             ),
         )

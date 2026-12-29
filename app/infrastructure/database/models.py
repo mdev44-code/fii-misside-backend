@@ -52,17 +52,49 @@ class Member(Base, UUIDMixin, TimestampMixin):
     invited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Rempli quand le membre finalise son inscription
     joined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Rempli à chaque passage vers ``active`` depuis un état non-actif.
+    # Reste ``None`` pour un membre jamais désactivé : ``ensure_dues``
+    # utilise alors ``joined_at`` comme début effectif. Après une
+    # réactivation, prend le pas sur ``joined_at`` afin que le rattrapage
+    # ne remonte pas dans la période d'inactivité du membre.
+    last_activated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     # ── Photo de profil (AWS S3) ───────────────────────────────────────────────
     # Stocke l'URL publique S3 de la photo uploadée.
     # Null si aucune photo n'a encore été définie.
     profile_picture_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
+    # ── Catégorie de cotisation (mode fixe) ───────────────────────────────────
+    # Un membre appartient à au plus une catégorie. Supprimer la catégorie
+    # d'un membre non inscrit ailleurs est interdit par la FK (RESTRICT) :
+    # côté service, on refuse d'abord la suppression tant qu'il reste des
+    # membres rattachés à la catégorie.
+    category_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("contribution_categories.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+
+    category: Mapped["ContributionCategory | None"] = relationship(
+        "ContributionCategory",
+        back_populates="members",
+        foreign_keys=[category_id],
+    )
+
     # ── Relations ─────────────────────────────────────────────────────────────
     contributions: Mapped[list["Contribution"]] = relationship(
         "Contribution",
         back_populates="member",
         foreign_keys="[Contribution.member_id]",
+        cascade="all, delete-orphan",
+    )
+    dues: Mapped[list["ContributionDue"]] = relationship(
+        "ContributionDue",
+        back_populates="member",
         cascade="all, delete-orphan",
     )
     notifications: Mapped[list["Notification"]] = relationship(
@@ -91,6 +123,14 @@ class AssociationSettings(Base, UUIDMixin):
     contribution_mode: Mapped[str] = mapped_column(String(10), default="free", nullable=False)
     fixed_amount: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
     currency: Mapped[str] = mapped_column(String(10), default="XOF", nullable=False)
+
+    # Rempli au passage free -> fixed. Vidé au retour en free. Sert de
+    # borne : les mois antérieurs ne sont jamais traités en fixed, même
+    # quand le mode courant est fixed.
+    fixed_mode_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     updated_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
@@ -580,3 +620,77 @@ class Archive(Base, UUIDMixin, TimestampMixin):
 
     def __repr__(self) -> str:
         return f"<Archive {self.title} type={self.file_type}>"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONTRIBUTION CATEGORY — Catégorie de cotisation (mode fixe)
+# ─────────────────────────────────────────────────────────────────────────────
+class ContributionCategory(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "contribution_categories"
+
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_contribution_categories_amount_positive"),
+    )
+
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
+
+    members: Mapped[list["Member"]] = relationship(
+        "Member",
+        back_populates="category",
+        foreign_keys="[Member.category_id]",
+    )
+
+    def __repr__(self) -> str:
+        return f"<ContributionCategory {self.name} = {self.amount}>"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONTRIBUTION DUE — Échéance mensuelle par membre
+# ─────────────────────────────────────────────────────────────────────────────
+class ContributionDue(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "contribution_dues"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "member_id",
+            "month",
+            "year",
+            name="uq_contribution_due_member_month_year",
+        ),
+    )
+
+    member_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("members.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    month: Mapped[int] = mapped_column(Integer, nullable=False)  # 1–12
+    year: Mapped[int] = mapped_column(Integer, nullable=False)
+    # free | fixed : mode actif au moment de la génération.
+    mode: Mapped[str] = mapped_column(String(10), nullable=False)
+    # Snapshot — peuvent devenir NULL si la catégorie disparaît ; on
+    # garde category_name pour afficher l'historique sans jointure.
+    category_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("contribution_categories.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    category_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # Montant attendu : NULL en free, NULL en fixed quand le membre
+    # n'a pas (encore) de catégorie.
+    expected_amount: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
+
+    member: Mapped["Member"] = relationship("Member", back_populates="dues")
+    category: Mapped["ContributionCategory | None"] = relationship(
+        "ContributionCategory",
+        foreign_keys=[category_id],
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<ContributionDue member={self.member_id} "
+            f"{self.month:02d}/{self.year} mode={self.mode} "
+            f"expected={self.expected_amount}>"
+        )
