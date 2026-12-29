@@ -291,6 +291,24 @@ async def get_my_contributions(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# GET /contributions/me/months — Mes mois (vue personnelle)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@router.get("/me/months")
+async def get_my_months(
+    current_member=Depends(get_current_member),
+    db: AsyncSession = Depends(get_db),
+):
+    service = ContributionService(db)
+    response = await service.get_my_months(current_member)
+    return success_response(
+        data=response.model_dump(),
+        message=f"{len(response.months)} mois",
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # GET /contributions — Toutes les cotisations (admin/trésorier)
 # ─────────────────────────────────────────────────────────────────────────────
 
