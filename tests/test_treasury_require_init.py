@@ -245,12 +245,12 @@ async def test_guard_returns_row_when_initialized() -> None:
 async def test_confirm_deposit_refused_before_init() -> None:
     """Dépôt refusé → ConflictError 409 et aucune écriture dans la session.
 
-    Nouvel ordre : Member → verrou (FOR UPDATE) balance → cotisation.
+    Ordre : Member → settings → verrou (FOR UPDATE) balance → cotisation.
     Ici la balance est absente, la garde refuse avant toute lecture
     de cotisation.
     """
     member = _member()
-    db = _QueueSession(scalars=[member, None])
+    db = _QueueSession(scalars=[member, _settings(mode="free"), None])
     svc = TreasuryService(db)
 
     with pytest.raises(ConflictError) as excinfo:
@@ -272,10 +272,9 @@ async def test_confirm_deposit_accepted_after_init(monkeypatch) -> None:
     member = _member()
     balance = _initialized_balance(amount=10_000.0)
 
-    # Scalars : Member → TreasuryBalance (verrou pris AVANT la lecture
-    # des cotisations) → Contribution existante (None) → AssociationSettings
-    # (dans _confirm_contribution).
-    db = _QueueSession(scalars=[member, balance, None, _settings()])
+    # Scalars : Member → settings → TreasuryBalance (verrou pris AVANT
+    # la lecture des cotisations) → Contribution existante (None).
+    db = _QueueSession(scalars=[member, _settings(mode="free"), balance, None])
     svc = TreasuryService(db)
 
     # Le broadcast lit d'autres tables ; on le neutralise pour cibler la garde.

@@ -9,8 +9,8 @@ from app.config import settings
 from app.domains.contributions.dues import (
     _month_index,
     ensure_dues,
+    ensure_fixed_payment_allowed,
     fill_null_fixed_dues_for_member,
-    member_fixed_debts,
     refresh_all_current_fixed_dues,
     refresh_current_due_for_category,
     refresh_current_due_for_member,
@@ -397,33 +397,17 @@ class ContributionService:
             amount = data.amount
             expected_amount = None
         else:
-            # Mode fixed : le montant vient de l'échéance du mois, pas du client.
-            if target_member.category_id is None:
-                raise BusinessRuleError(
-                    f"{target_member.full_name} n'a pas de catégorie : "
-                    "classez-le avant d'enregistrer sa cotisation."
-                )
-            debts = await member_fixed_debts(self._db, member_id=target_member.id)
-            if debts:
-                raise BusinessRuleError(
-                    f"{target_member.full_name} a des mois d'arriérés à régler avant "
-                    "sa cotisation du mois en cours."
-                )
-            due_result = await self._db.execute(
-                select(ContributionDue).where(
-                    ContributionDue.member_id == target_member.id,
-                    ContributionDue.month == month,
-                    ContributionDue.year == year,
-                )
+            # Mode fixed : le montant vient de l'échéance du mois, pas du
+            # client — on ne passe donc PAS ``client_amount`` au helper
+            # partagé (pas de comparaison d'égalité, à la différence du
+            # chemin ``confirm_deposit``).
+            expected_amount, _due = await ensure_fixed_payment_allowed(
+                self._db,
+                member=target_member,
+                month=month,
+                year=year,
             )
-            due = due_result.scalar_one_or_none()
-            if due is None or due.expected_amount is None:
-                raise BusinessRuleError(
-                    "Aucun montant attendu n'est fixé pour ce mois. "
-                    "Vérifiez la catégorie du membre."
-                )
-            amount = float(due.expected_amount)
-            expected_amount = float(due.expected_amount)
+            amount = expected_amount
 
         # ── 4. Verrou + garde : la caisse DOIT être initialisée ────────────
         # On prend le verrou ``FOR UPDATE`` AVANT de lire la cotisation

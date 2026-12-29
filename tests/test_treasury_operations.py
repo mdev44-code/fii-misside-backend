@@ -197,7 +197,7 @@ async def test_deposit_sets_kind_deposit_and_batch_id(monkeypatch) -> None:
     """Un dépôt individuel → ``kind='deposit'`` + batch_id unique + pas de family_name."""
     member = _member()
     balance = _initialized_balance(amount=10_000.0)
-    db = _QueueSession(scalars=[member, balance, None, _settings()])
+    db = _QueueSession(scalars=[member, _settings(mode="free"), balance, None])
     svc = TreasuryService(db)
 
     from app.domains.treasury import service as treasury_mod

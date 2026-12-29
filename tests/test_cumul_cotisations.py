@@ -40,6 +40,7 @@ from app.domains.treasury.service import TreasuryService
 from app.infrastructure.database.models import (
     AssociationSettings,
     Contribution,
+    ContributionDue,
     Family,
     FamilyMember,
     Member,
@@ -228,7 +229,8 @@ async def test_deposit_refused_when_already_confirmed_this_month() -> None:
         amount=5_000.0,
     )
 
-    db = _QueueSession(scalars=[member, balance, existing])
+    # Member → settings → verrou balance → cotisation existante.
+    db = _QueueSession(scalars=[member, _settings(mode="free"), balance, existing])
     svc = TreasuryService(db)
 
     with pytest.raises(ConflictError) as excinfo:
@@ -260,8 +262,8 @@ async def test_deposit_accepted_when_declared_this_month(monkeypatch) -> None:
     )
     balance = _initialized_balance(amount=10_000.0)
 
-    # Member → verrou balance → cotisation existante → settings.
-    db = _QueueSession(scalars=[member, balance, existing, _settings()])
+    # Member → settings → verrou balance → cotisation existante.
+    db = _QueueSession(scalars=[member, _settings(mode="free"), balance, existing])
     svc = TreasuryService(db)
 
     from app.domains.treasury import service as treasury_mod
@@ -309,7 +311,7 @@ async def test_deposit_rejects_contribution_id_wrong_member() -> None:
         year=now.year,
     )
 
-    db = _QueueSession(scalars=[member, balance, wrong_contrib])
+    db = _QueueSession(scalars=[member, _settings(mode="free"), balance, wrong_contrib])
     svc = TreasuryService(db)
 
     with pytest.raises(BusinessRuleError) as excinfo:
@@ -341,7 +343,7 @@ async def test_deposit_rejects_contribution_id_wrong_month() -> None:
         year=prev_year,
     )
 
-    db = _QueueSession(scalars=[member, balance, wrong_contrib])
+    db = _QueueSession(scalars=[member, _settings(mode="free"), balance, wrong_contrib])
     svc = TreasuryService(db)
 
     with pytest.raises(BusinessRuleError) as excinfo:
@@ -363,7 +365,7 @@ async def test_deposit_rejects_unknown_contribution_id() -> None:
     """Le contribution_id ne correspond à rien en base → 404."""
     member = _member()
     balance = _initialized_balance(amount=10_000.0)
-    db = _QueueSession(scalars=[member, balance, None])
+    db = _QueueSession(scalars=[member, _settings(mode="free"), balance, None])
     svc = TreasuryService(db)
 
     with pytest.raises(NotFoundError):
@@ -818,7 +820,8 @@ async def test_deposit_locks_balance_before_reading_contributions(monkeypatch) -
     """``confirm_deposit`` : le FOR UPDATE précède la lecture ``contributions``."""
     member = _member()
     balance = _initialized_balance(amount=10_000.0)
-    db = _QueueSession(scalars=[member, balance, None, _settings()])
+    # Member → settings → verrou balance → cotisation existante (None).
+    db = _QueueSession(scalars=[member, _settings(mode="free"), balance, None])
     svc = TreasuryService(db)
 
     from app.domains.treasury import service as treasury_mod
@@ -899,3 +902,252 @@ async def test_add_family_contribution_locks_before_reading_contribs(monkeypatch
     assert lock_idx < contrib_idx, (
         f"FOR UPDATE (#{lock_idx}) doit précéder la lecture contributions (#{contrib_idx})"
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8 — POST /treasury/deposit : règles du mode fixe
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _fixed_settings() -> AssociationSettings:
+    s = _settings(mode="fixed")
+    s.fixed_mode_started_at = datetime(2026, 1, 1, tzinfo=UTC)
+    return s
+
+
+def _due_for(member_id: uuid.UUID, amount: float | None = 5_000.0) -> ContributionDue:
+    """Fabrique une échéance ``fixed`` pour le mois courant."""
+    now = datetime.now(UTC)
+    d = ContributionDue(
+        member_id=member_id,
+        month=now.month,
+        year=now.year,
+        mode="fixed",
+        category_id=None,
+        category_name="Standard",
+        expected_amount=amount,
+    )
+    d.id = uuid.uuid4()
+    return d
+
+
+async def test_deposit_fixed_refused_without_category() -> None:
+    """Mode fixe + membre sans catégorie → BusinessRuleError, pas d'écriture."""
+    member = _member()  # category_id est None par défaut
+    balance = _initialized_balance(amount=10_000.0)
+    before_balance = float(balance.balance)
+    # Member → settings (fixed). Refus avant toute autre lecture.
+    db = _QueueSession(scalars=[member, _fixed_settings()])
+    svc = TreasuryService(db)
+
+    with pytest.raises(BusinessRuleError) as excinfo:
+        await svc.confirm_deposit(
+            data=ConfirmDepositRequest(member_id=str(member.id), amount=5_000.0),
+            treasurer=_treasurer(),
+        )
+
+    assert "pas de catégorie" in excinfo.value.message.lower()
+    assert _writes(db) == []
+    assert db.flush_count == 0
+    assert float(balance.balance) == before_balance
+
+
+async def test_deposit_fixed_refused_when_member_has_debts() -> None:
+    """Mode fixe + dettes fixe en attente → refus, pas d'écriture."""
+    member = _member()
+    member.category_id = uuid.uuid4()
+    balance = _initialized_balance(amount=10_000.0)
+    before_balance = float(balance.balance)
+
+    now = datetime.now(UTC)
+    # Une dette = une échéance fixe passée sans cotisation CONFIRMED.
+    old_month = 12 if now.month == 1 else now.month - 1
+    old_year = now.year - 1 if now.month == 1 else now.year
+    debt = ContributionDue(
+        member_id=member.id,
+        month=old_month,
+        year=old_year,
+        mode="fixed",
+        category_id=None,
+        category_name="Standard",
+        expected_amount=5_000.0,
+    )
+    debt.id = uuid.uuid4()
+
+    # member_fixed_debts : rows_all = [paid tuples], scalars_all = [dues list].
+    db = _QueueSession(
+        scalars=[member, _fixed_settings()],
+        rows_all=[[]],
+        scalars_all=[[debt]],
+    )
+    svc = TreasuryService(db)
+
+    with pytest.raises(BusinessRuleError) as excinfo:
+        await svc.confirm_deposit(
+            data=ConfirmDepositRequest(member_id=str(member.id), amount=5_000.0),
+            treasurer=_treasurer(),
+        )
+
+    assert "arriérés" in excinfo.value.message.lower()
+    assert _writes(db) == []
+    assert db.flush_count == 0
+    assert float(balance.balance) == before_balance
+
+
+async def test_deposit_fixed_refused_without_due() -> None:
+    """Mode fixe + aucune échéance ce mois → refus."""
+    member = _member()
+    member.category_id = uuid.uuid4()
+    # Le solde n'est jamais lu : le refus tombe avant le verrou.
+    # Member → settings → (member_fixed_debts : no paid, no debts) → due (None).
+    db = _QueueSession(
+        scalars=[member, _fixed_settings(), None],
+        rows_all=[[]],
+        scalars_all=[[]],
+    )
+    svc = TreasuryService(db)
+
+    with pytest.raises(BusinessRuleError) as excinfo:
+        await svc.confirm_deposit(
+            data=ConfirmDepositRequest(member_id=str(member.id), amount=5_000.0),
+            treasurer=_treasurer(),
+        )
+
+    assert "montant attendu" in excinfo.value.message.lower()
+    assert _writes(db) == []
+    assert db.flush_count == 0
+
+
+async def test_deposit_fixed_refused_when_amount_mismatches_due() -> None:
+    """Mode fixe + ``data.amount`` != échéance → refus total."""
+    member = _member()
+    member.category_id = uuid.uuid4()
+    # Le solde n'est jamais lu : le refus tombe avant le verrou.
+    due = _due_for(member.id, amount=5_000.0)
+    # Member → settings → (member_fixed_debts) → due.
+    db = _QueueSession(
+        scalars=[member, _fixed_settings(), due],
+        rows_all=[[]],
+        scalars_all=[[]],
+    )
+    svc = TreasuryService(db)
+
+    with pytest.raises(BusinessRuleError) as excinfo:
+        await svc.confirm_deposit(
+            data=ConfirmDepositRequest(member_id=str(member.id), amount=4_000.0),
+            treasurer=_treasurer(),
+        )
+
+    msg = excinfo.value.message.lower()
+    assert "montant incorrect" in msg or "attendu" in msg
+    assert _writes(db) == []
+    assert db.flush_count == 0
+
+
+async def test_deposit_fixed_accepts_matching_amount_and_persists(monkeypatch) -> None:
+    """Mode fixe + montant conforme → cotisation créée avec mode fixe et expected_amount."""
+    member = _member()
+    member.category_id = uuid.uuid4()
+    balance = _initialized_balance(amount=10_000.0)
+    due = _due_for(member.id, amount=5_000.0)
+    # Member → settings → (member_fixed_debts) → due → verrou balance → existing (None).
+    db = _QueueSession(
+        scalars=[member, _fixed_settings(), due, balance, None],
+        rows_all=[[]],
+        scalars_all=[[]],
+    )
+    svc = TreasuryService(db)
+
+    from app.domains.treasury import service as treasury_mod
+
+    monkeypatch.setattr(
+        treasury_mod.NotificationService,
+        "send_contribution_received_broadcast",
+        AsyncMock(return_value=None),
+    )
+
+    response = await svc.confirm_deposit(
+        data=ConfirmDepositRequest(member_id=str(member.id), amount=5_000.0),
+        treasurer=_treasurer(),
+    )
+
+    # La cotisation ajoutée doit porter le mode fixe et expected_amount du due.
+    added_contribs = [o for o in db.added if isinstance(o, Contribution)]
+    assert len(added_contribs) == 1
+    assert added_contribs[0].contribution_mode == "fixed"
+    assert float(added_contribs[0].expected_amount) == 5_000.0
+    assert float(added_contribs[0].amount) == 5_000.0
+    # Transaction + solde incrémenté.
+    tx = [o for o in db.added if isinstance(o, Transaction)]
+    assert len(tx) == 1
+    assert float(balance.balance) == 15_000.0
+    assert response.amount == 5_000.0
+
+
+async def test_deposit_fixed_confirms_existing_declared_with_fixed_mode(monkeypatch) -> None:
+    """Mode fixe + cotisation DECLARED existante → confirmée (mode + expected_amount)."""
+    member = _member()
+    member.category_id = uuid.uuid4()
+    balance = _initialized_balance(amount=10_000.0)
+    due = _due_for(member.id, amount=5_000.0)
+    now = datetime.now(UTC)
+    existing = _contribution(
+        member_id=member.id,
+        month=now.month,
+        year=now.year,
+        status=ContributionStatus.DECLARED.value,
+    )
+    db = _QueueSession(
+        scalars=[member, _fixed_settings(), due, balance, existing],
+        rows_all=[[]],
+        scalars_all=[[]],
+    )
+    svc = TreasuryService(db)
+
+    from app.domains.treasury import service as treasury_mod
+
+    monkeypatch.setattr(
+        treasury_mod.NotificationService,
+        "send_contribution_received_broadcast",
+        AsyncMock(return_value=None),
+    )
+
+    await svc.confirm_deposit(
+        data=ConfirmDepositRequest(member_id=str(member.id), amount=5_000.0),
+        treasurer=_treasurer(),
+    )
+
+    # Aucune NOUVELLE Contribution : on a confirmé l'existante.
+    assert [o for o in db.added if isinstance(o, Contribution)] == []
+    assert existing.status == ContributionStatus.CONFIRMED
+    assert existing.contribution_mode == "fixed"
+    assert float(existing.expected_amount) == 5_000.0
+    assert float(existing.amount) == 5_000.0
+
+
+async def test_deposit_free_mode_unchanged(monkeypatch) -> None:
+    """Non-régression du mode libre : aucune validation fixe, montant libre persisté."""
+    member = _member()
+    balance = _initialized_balance(amount=10_000.0)
+    # Member → settings (free) → verrou balance → existing (None).
+    db = _QueueSession(scalars=[member, _settings(mode="free"), balance, None])
+    svc = TreasuryService(db)
+
+    from app.domains.treasury import service as treasury_mod
+
+    monkeypatch.setattr(
+        treasury_mod.NotificationService,
+        "send_contribution_received_broadcast",
+        AsyncMock(return_value=None),
+    )
+
+    await svc.confirm_deposit(
+        data=ConfirmDepositRequest(member_id=str(member.id), amount=1_234.0),
+        treasurer=_treasurer(),
+    )
+
+    added_contribs = [o for o in db.added if isinstance(o, Contribution)]
+    assert len(added_contribs) == 1
+    assert added_contribs[0].contribution_mode == "free"
+    assert added_contribs[0].expected_amount is None
+    assert float(added_contribs[0].amount) == 1_234.0

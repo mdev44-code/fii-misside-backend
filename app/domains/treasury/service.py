@@ -8,7 +8,11 @@ from datetime import UTC, datetime
 from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.domains.contributions.dues import ensure_dues, member_fixed_debts
+from app.domains.contributions.dues import (
+    ensure_dues,
+    ensure_fixed_payment_allowed,
+    member_fixed_debts,
+)
 from app.domains.notifications.service import NotificationService
 from app.domains.treasury.schemas import (
     ArrearsListResponse,
@@ -224,14 +228,36 @@ class TreasuryService:
                     f"contribution_id invalide : {data.contribution_id}"
                 ) from exc
 
-        # 3. Verrou + garde : la caisse DOIT être initialisée. On prend
+        # 3. Rattrape les échéances, puis lit le mode courant.
+        # En mode fixe, les mêmes règles que ``add_contribution_by_treasurer``
+        # s'appliquent : catégorie obligatoire, pas de dette, échéance
+        # du mois en cours chiffrée, montant client == échéance.
+        # L'ordre (ensure_dues → settings → fixed checks → lock) est
+        # calqué sur ``add_contribution_by_treasurer`` : les refus de mode
+        # fixe tombent AVANT le verrou, donc sans écriture ni ligne verrouillée.
+        await ensure_dues(self._db)
+
+        settings_result = await self._db.execute(select(AssociationSettings))
+        asso_settings = settings_result.scalar_one_or_none()
+        contribution_mode = asso_settings.contribution_mode if asso_settings else "free"
+        expected_amount: float | None = None
+        if contribution_mode == "fixed":
+            expected_amount, _due = await ensure_fixed_payment_allowed(
+                self._db,
+                member=member,
+                month=month,
+                year=year,
+                client_amount=data.amount,
+            )
+
+        # 4. Verrou + garde : la caisse DOIT être initialisée. On prend
         # le verrou ``FOR UPDATE`` AVANT de lire les cotisations du mois
         # afin de sérialiser les requêtes concurrentes : deux comptables
         # qui confirment en même temps un dépôt pour le même membre ne
         # peuvent plus se faufiler entre le check et l'écriture.
         balance = await require_initialized_balance(self._db)
 
-        # 4. Charge la cotisation du mois APRÈS le verrou.
+        # 5. Charge la cotisation du mois APRÈS le verrou.
         existing_contrib: Contribution | None = None
         if contrib_uuid is not None:
             contrib_result = await self._db.execute(
@@ -257,7 +283,7 @@ class TreasuryService:
             )
             existing_contrib = existing_result.scalar_one_or_none()
 
-        # 5. Une seule cotisation confirmée par membre et par mois :
+        # 6. Une seule cotisation confirmée par membre et par mois :
         # le refus laisse la base intacte (aucun ``add``/``flush`` n'a eu
         # lieu entre le verrou et ce point ; le rollback relâche le verrou).
         if existing_contrib and existing_contrib.status == ContributionStatus.CONFIRMED:
@@ -266,7 +292,7 @@ class TreasuryService:
         current_balance = float(balance.balance)
         new_balance = current_balance + data.amount
 
-        # 3. Crée la transaction
+        # 7. Crée la transaction
         tx = Transaction(
             type=TransactionType.DEPOSIT,
             kind=TransactionKind.DEPOSIT,
@@ -282,12 +308,14 @@ class TreasuryService:
         )
         self._db.add(tx)
 
-        # 4. Met à jour le solde
+        # 8. Met à jour le solde
         balance.balance = new_balance
 
         await self._db.flush()
 
-        # 5. Confirme la contribution du mois en cours
+        # 9. Confirme la contribution du mois en cours — en mode fixe,
+        # on persiste le ``contribution_mode`` et l'``expected_amount``
+        # calculés ci-dessus à partir de l'échéance.
         await self._confirm_contribution(
             member_id=data.member_id,
             transaction_id=tx.id,
@@ -295,6 +323,8 @@ class TreasuryService:
             existing=existing_contrib,
             month=month,
             year=year,
+            contribution_mode=contribution_mode,
+            expected_amount=expected_amount,
         )
 
         notification_service = NotificationService(self._db)
@@ -833,9 +863,7 @@ class TreasuryService:
                 # Pour l'utilisateur : lister toutes les dettes strictement
                 # plus anciennes que la plus ancienne demande qui ne sont
                 # pas dans la liste — c'est ce qui bloque le règlement.
-                newest_requested_idx = max(
-                    self._month_index(y, m) for m, y in requested_fixed_keys
-                )
+                newest_requested_idx = max(self._month_index(y, m) for m, y in requested_fixed_keys)
                 missing = [
                     k
                     for k in debt_keys_ordered
@@ -1618,20 +1646,17 @@ class TreasuryService:
         existing: Contribution | None,
         month: int,
         year: int,
+        contribution_mode: str,
+        expected_amount: float | None,
     ) -> None:
+        """Confirme la cotisation du mois ou en crée une nouvelle.
+
+        ``contribution_mode`` et ``expected_amount`` sont imposés par le
+        chemin d'appel : en mode fixe, ils viennent de l'échéance du mois
+        (``ContributionDue``) et PAS du champ hérité
+        ``association_settings.fixed_amount``.
+        """
         now = datetime.now(UTC)
-
-        # Lit le mode de cotisation actuel depuis la BDD
-        settings_result = await self._db.execute(select(AssociationSettings))
-        asso_settings = settings_result.scalar_one_or_none()
-
-        contribution_mode = "free"
-        expected_amount = None
-
-        if asso_settings:
-            contribution_mode = asso_settings.contribution_mode
-            if contribution_mode == "fixed" and asso_settings.fixed_amount:
-                expected_amount = float(asso_settings.fixed_amount)
 
         if existing is not None:
             existing.status = ContributionStatus.CONFIRMED

@@ -51,6 +51,7 @@ from app.infrastructure.database.models import (
     TreasuryBalance,
 )
 from app.shared.enums import ContributionStatus, MemberStatus
+from app.shared.exceptions import BusinessRuleError
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -531,6 +532,62 @@ async def member_fixed_debts(
             continue
         debts.append(due)
     return debts
+
+
+async def ensure_fixed_payment_allowed(
+    db: AsyncSession,
+    *,
+    member: Member,
+    month: int,
+    year: int,
+    client_amount: float | None = None,
+) -> tuple[float, ContributionDue]:
+    """Valide qu'un paiement FIXE du mois courant est recevable pour ce membre.
+
+    Règles communes à ``confirm_deposit`` et ``add_contribution_by_treasurer`` :
+      - le membre a une catégorie ;
+      - il n'a aucune dette FIXE en attente (via ``member_fixed_debts``) ;
+      - une échéance existe pour (member, month, year) avec un montant attendu ;
+      - si ``client_amount`` est fourni, il DOIT être strictement égal à
+        l'échéance (tolérance 1 centime pour absorber les arrondis float).
+
+    ``ensure_dues`` DOIT avoir été appelée au préalable.
+    Lève ``BusinessRuleError`` sans écrire en cas de refus. Renvoie
+    ``(expected_amount, due)`` en cas de succès.
+    """
+    if member.category_id is None:
+        raise BusinessRuleError(
+            f"{member.full_name} n'a pas de catégorie : "
+            "classez-le avant d'enregistrer sa cotisation."
+        )
+
+    debts = await member_fixed_debts(db, member_id=member.id)
+    if debts:
+        raise BusinessRuleError(
+            f"{member.full_name} a des mois d'arriérés à régler avant "
+            "sa cotisation du mois en cours."
+        )
+
+    due_result = await db.execute(
+        select(ContributionDue).where(
+            ContributionDue.member_id == member.id,
+            ContributionDue.month == month,
+            ContributionDue.year == year,
+        )
+    )
+    due = due_result.scalar_one_or_none()
+    if due is None or due.expected_amount is None:
+        raise BusinessRuleError(
+            "Aucun montant attendu n'est fixé pour ce mois. Vérifiez la catégorie du membre."
+        )
+
+    expected = float(due.expected_amount)
+    if client_amount is not None and abs(float(client_amount) - expected) > 0.01:
+        raise BusinessRuleError(
+            f"Montant incorrect pour {member.full_name} : "
+            f"attendu {expected:,.0f} FCFA, reçu {float(client_amount):,.0f} FCFA."
+        )
+    return expected, due
 
 
 async def ensure_dues_from_sql(db: AsyncSession) -> None:

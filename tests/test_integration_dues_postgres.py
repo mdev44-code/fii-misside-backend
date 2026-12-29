@@ -41,16 +41,21 @@ from app.domains.contributions.schemas import (
     SetCategoryMembersRequest,
 )
 from app.domains.contributions.service import ContributionService
-from app.domains.treasury.schemas import ArrearsMonthPayment, ArrearsPaymentRequest
+from app.domains.treasury.schemas import (
+    ArrearsMonthPayment,
+    ArrearsPaymentRequest,
+    ConfirmDepositRequest,
+)
 from app.domains.treasury.service import TreasuryService
 from app.infrastructure.database.models import (
     AssociationSettings,
+    Contribution,
     ContributionCategory,
     ContributionDue,
     Member,
     TreasuryBalance,
 )
-from app.shared.enums import MemberStatus
+from app.shared.enums import ContributionStatus, MemberStatus
 from app.shared.exceptions import BusinessRuleError, ConflictError
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
@@ -75,8 +80,7 @@ async def session(monkeypatch) -> AsyncIterator[AsyncSession]:
     assert TEST_DATABASE_URL, "TEST_DATABASE_URL requis"
     if "test" not in TEST_DATABASE_URL.lower():
         pytest.skip(
-            "TEST_DATABASE_URL doit pointer sur une base de TEST dédiée "
-            "(nom contenant « test »)."
+            "TEST_DATABASE_URL doit pointer sur une base de TEST dédiée (nom contenant « test »)."
         )
 
     # Rétablit la vraie ``ensure_dues`` que la fixture autouse du
@@ -168,9 +172,7 @@ async def _add_member(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-async def test_member_added_after_first_generation_gets_current_month(
-    session, monkeypatch
-) -> None:
+async def test_member_added_after_first_generation_gets_current_month(session, monkeypatch) -> None:
     now = datetime(2026, 7, 10, tzinfo=UTC)
 
     class _Frozen(datetime):
@@ -253,9 +255,7 @@ async def test_reactivated_member_gets_current_month_only(session, monkeypatch) 
     # simule directement — le service members fait ça via
     # ``delete_current_due_if_unpaid``).
     await session.execute(
-        text(
-            "DELETE FROM contribution_dues WHERE member_id=:mid AND month=:m AND year=:y"
-        ),
+        text("DELETE FROM contribution_dues WHERE member_id=:mid AND month=:m AND year=:y"),
         {"mid": carla.id, "m": 7, "y": 2026},
     )
     carla.status = MemberStatus.INACTIVE.value
@@ -313,9 +313,7 @@ async def _setup_fixed_debts(
     return diane, cat, balance, treasurer
 
 
-async def test_record_arrears_refuses_recent_without_oldest(
-    session, monkeypatch
-) -> None:
+async def test_record_arrears_refuses_recent_without_oldest(session, monkeypatch) -> None:
     now = datetime(2026, 7, 10, tzinfo=UTC)
 
     class _Frozen(datetime):
@@ -529,21 +527,237 @@ async def test_ensure_dues_is_idempotent_on_postgres(session, monkeypatch) -> No
 
     await ensure_dues(session)
     await session.commit()
-    count1 = (
-        await session.execute(text("SELECT count(*) FROM contribution_dues"))
-    ).scalar_one()
+    count1 = (await session.execute(text("SELECT count(*) FROM contribution_dues"))).scalar_one()
 
     await ensure_dues(session)
     await session.commit()
-    count2 = (
-        await session.execute(text("SELECT count(*) FROM contribution_dues"))
-    ).scalar_one()
+    count2 = (await session.execute(text("SELECT count(*) FROM contribution_dues"))).scalar_one()
 
     assert count1 == count2 and count1 > 0
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. confirm_deposit en mode fixe (POST /treasury/deposit)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+async def test_confirm_deposit_fixed_refused_without_category(session, monkeypatch) -> None:
+    """Mode fixe + membre sans catégorie → refus, pas d'écriture."""
+    now = datetime(2026, 7, 10, tzinfo=UTC)
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr("app.domains.contributions.dues.datetime", _Frozen)
+    monkeypatch.setattr("app.domains.treasury.service.datetime", _Frozen)
+
+    treasurer, balance, _settings = await _seed_treasury(
+        session,
+        initialized_at=datetime(2026, 1, 1, tzinfo=UTC),
+        mode="fixed",
+        fixed_started_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    # Pas de catégorie (classement omis).
+    member = await _add_member(
+        session,
+        name="Sans-catégorie",
+        phone="+221770000030",
+        joined_at=datetime(2026, 6, 1, tzinfo=UTC),
+    )
+    initial_balance = float(balance.balance)
+    member_id = member.id
+    await session.commit()
+
+    svc = TreasuryService(session)
+    with pytest.raises(BusinessRuleError) as exc:
+        await svc.confirm_deposit(
+            data=ConfirmDepositRequest(member_id=str(member_id), amount=5_000.0),
+            treasurer=treasurer,
+        )
+    assert "catégorie" in exc.value.message.lower()
+
+    await session.rollback()
+    # Solde intact, aucune Contribution créée — on relit par SQL direct pour
+    # éviter les attributs expirés après rollback.
+    row = (await session.execute(text("SELECT balance FROM treasury_balance"))).one()
+    assert float(row[0]) == initial_balance
+    count = (
+        await session.execute(
+            text("SELECT count(*) FROM contributions WHERE member_id = :mid"),
+            {"mid": member_id},
+        )
+    ).scalar_one()
+    assert count == 0
+
+
+async def test_confirm_deposit_fixed_refused_amount_mismatch(session, monkeypatch) -> None:
+    """Mode fixe + ``data.amount`` != échéance → refus, rien n'est écrit."""
+    now = datetime(2026, 7, 10, tzinfo=UTC)
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr("app.domains.contributions.dues.datetime", _Frozen)
+    monkeypatch.setattr("app.domains.treasury.service.datetime", _Frozen)
+
+    treasurer, balance, _settings = await _seed_treasury(
+        session,
+        initialized_at=datetime(2026, 7, 1, tzinfo=UTC),
+        mode="fixed",
+        fixed_started_at=datetime(2026, 7, 1, tzinfo=UTC),
+    )
+    cat = ContributionCategory(name="Standard", amount=5_000.0)
+    session.add(cat)
+    await session.flush()
+    member = await _add_member(
+        session,
+        name="Classé",
+        phone="+221770000031",
+        joined_at=datetime(2026, 7, 1, tzinfo=UTC),
+        category_id=cat.id,
+    )
+    initial_balance = float(balance.balance)
+    member_id = member.id
+    await session.commit()
+    # Génère l'échéance du mois courant (5_000).
+    await ensure_dues(session)
+    await session.commit()
+
+    svc = TreasuryService(session)
+    with pytest.raises(BusinessRuleError) as exc:
+        await svc.confirm_deposit(
+            # Montant divergent du montant de l'échéance (5_000).
+            data=ConfirmDepositRequest(member_id=str(member_id), amount=4_000.0),
+            treasurer=treasurer,
+        )
+    assert "montant" in exc.value.message.lower()
+
+    await session.rollback()
+    row = (await session.execute(text("SELECT balance FROM treasury_balance"))).one()
+    assert float(row[0]) == initial_balance
+    count = (
+        await session.execute(
+            text("SELECT count(*) FROM contributions WHERE member_id = :mid"),
+            {"mid": member_id},
+        )
+    ).scalar_one()
+    assert count == 0
+
+
+async def test_confirm_deposit_fixed_accepts_and_persists(session, monkeypatch) -> None:
+    """Mode fixe, membre classé, montant conforme : cotisation en mode fixe
+    avec ``expected_amount`` recopié depuis l'échéance."""
+    now = datetime(2026, 7, 10, tzinfo=UTC)
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr("app.domains.contributions.dues.datetime", _Frozen)
+    monkeypatch.setattr("app.domains.treasury.service.datetime", _Frozen)
+
+    treasurer, balance, _settings = await _seed_treasury(
+        session,
+        initialized_at=datetime(2026, 7, 1, tzinfo=UTC),
+        mode="fixed",
+        fixed_started_at=datetime(2026, 7, 1, tzinfo=UTC),
+    )
+    cat = ContributionCategory(name="Standard", amount=5_000.0)
+    session.add(cat)
+    await session.flush()
+    member = await _add_member(
+        session,
+        name="Classé",
+        phone="+221770000032",
+        joined_at=datetime(2026, 7, 1, tzinfo=UTC),
+        category_id=cat.id,
+    )
+    # Broadcasts : les tests ne prennent pas d'engagement sur leur I/O.
+    from unittest.mock import AsyncMock as _AsyncMock
+
+    from app.domains.treasury import service as treasury_mod
+
+    monkeypatch.setattr(
+        treasury_mod.NotificationService,
+        "send_contribution_received_broadcast",
+        _AsyncMock(return_value=None),
+    )
+
+    initial_balance = float(balance.balance)
+    await session.commit()
+    await ensure_dues(session)
+    await session.commit()
+
+    svc = TreasuryService(session)
+    response = await svc.confirm_deposit(
+        data=ConfirmDepositRequest(member_id=str(member.id), amount=5_000.0),
+        treasurer=treasurer,
+    )
+    await session.commit()
+    assert response.amount == 5_000.0
+
+    # Cotisation stockée avec le mode fixe et le montant attendu.
+    res = await session.execute(select(Contribution).where(Contribution.member_id == member.id))
+    contrib = res.scalar_one()
+    assert contrib.status == ContributionStatus.CONFIRMED
+    assert contrib.contribution_mode == "fixed"
+    assert float(contrib.expected_amount) == 5_000.0
+    assert float(contrib.amount) == 5_000.0
+
+    await session.refresh(balance)
+    assert float(balance.balance) == initial_balance + 5_000.0
+
+
+async def test_confirm_deposit_fixed_refused_with_debts(session, monkeypatch) -> None:
+    """Mode fixe + dettes en attente → refus, pas d'écriture (régler l'arriéré d'abord)."""
+    now = datetime(2026, 7, 10, tzinfo=UTC)
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr("app.domains.contributions.dues.datetime", _Frozen)
+    monkeypatch.setattr("app.domains.treasury.service.datetime", _Frozen)
+
+    diane, _cat, balance, treasurer = await _setup_fixed_debts(session, now)
+    initial_balance = float(balance.balance)
+    diane_id = diane.id
+
+    svc = TreasuryService(session)
+    with pytest.raises(BusinessRuleError) as exc:
+        await svc.confirm_deposit(
+            data=ConfirmDepositRequest(member_id=str(diane_id), amount=5_000.0),
+            treasurer=treasurer,
+        )
+    assert "arriérés" in exc.value.message.lower()
+
+    await session.rollback()
+    row = (await session.execute(text("SELECT balance FROM treasury_balance"))).one()
+    assert float(row[0]) == initial_balance
+    count = (
+        await session.execute(
+            text(
+                "SELECT count(*) FROM contributions WHERE member_id = :mid"
+                " AND contribution_month = 7 AND contribution_year = 2026"
+            ),
+            {"mid": diane_id},
+        )
+    ).scalar_one()
+    assert count == 0
+
+
 # Mentionné dans __all__ pour éviter les imports inutilisés dans l'audit.
 __all__ = [
+    "test_confirm_deposit_fixed_accepts_and_persists",
+    "test_confirm_deposit_fixed_refused_amount_mismatch",
+    "test_confirm_deposit_fixed_refused_with_debts",
+    "test_confirm_deposit_fixed_refused_without_category",
     "test_delete_category_detaches_inactive_members",
     "test_delete_category_refuses_with_active_member",
     "test_ensure_dues_is_idempotent_on_postgres",
