@@ -11,7 +11,6 @@ import pytest
 
 from app.shared.phone import canonicalize_phone, clean_phone
 
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Numéros valides — format international obligatoire pour les écritures
 # ─────────────────────────────────────────────────────────────────────────────

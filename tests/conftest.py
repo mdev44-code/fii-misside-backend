@@ -7,9 +7,35 @@ installe ce fake comme ``_redis_client`` dans le module
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from app.infrastructure.cache import redis as redis_module
+
+
+@pytest.fixture(autouse=True)
+def _noop_ensure_dues(monkeypatch):
+    """Désactive ``ensure_dues`` dans les tests qui mockent la session.
+
+    Les tests du projet s'appuient sur un ``_QueueSession`` FIFO : ils
+    pré-posent précisément les résultats attendus pour chaque appel SQL.
+    ``ensure_dues`` ajoute plusieurs lectures que ces tests n'ont pas de
+    raison d'anticiper ; on la court-circuite donc par défaut. Les tests
+    dédiés aux échéances (``test_dues.py``) peuvent restaurer la vraie
+    implémentation via ``monkeypatch.undo()``.
+    """
+    stub = AsyncMock(return_value=None)
+    for module in (
+        "app.domains.contributions.service",
+        "app.domains.treasury.service",
+        "app.domains.families.service",
+        "app.domains.members.service",
+    ):
+        try:
+            monkeypatch.setattr(f"{module}.ensure_dues", stub)
+        except AttributeError:
+            pass
 
 
 class FakeRedis:
@@ -42,9 +68,7 @@ class FakeRedis:
         return self._store.get(key)
 
     async def delete(self, key: str) -> int:
-        existed = (
-            key in self._store or key in self._hashes or key in self._sets
-        )
+        existed = key in self._store or key in self._hashes or key in self._sets
         self._store.pop(key, None)
         self._hashes.pop(key, None)
         self._sets.pop(key, None)
@@ -60,21 +84,13 @@ class FakeRedis:
         return current
 
     async def expire(self, key: str, ttl: int) -> bool:
-        if (
-            key not in self._store
-            and key not in self._hashes
-            and key not in self._sets
-        ):
+        if key not in self._store and key not in self._hashes and key not in self._sets:
             return False
         self._ttls[key] = int(ttl)
         return True
 
     async def ttl(self, key: str) -> int:
-        if (
-            key not in self._store
-            and key not in self._hashes
-            and key not in self._sets
-        ):
+        if key not in self._store and key not in self._hashes and key not in self._sets:
             return -2
         return self._ttls.get(key, -1)
 

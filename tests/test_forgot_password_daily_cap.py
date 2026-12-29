@@ -126,9 +126,7 @@ async def test_two_emails_have_independent_counters(fake_redis, monkeypatch) -> 
     cooldown_alice = "pwd_reset_cooldown:alice@example.com"
     for _ in range(5):
         fake_redis.expire_now(cooldown_alice)
-        await svc_alice.request_password_reset(
-            ForgotPasswordRequest(email="alice@example.com")
-        )
+        await svc_alice.request_password_reset(ForgotPasswordRequest(email="alice@example.com"))
 
     # Bob doit encore pouvoir recevoir son premier OTP.
     cooldown_bob = "pwd_reset_cooldown:bob@example.com"

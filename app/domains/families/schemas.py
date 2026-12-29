@@ -51,7 +51,11 @@ class FamilyContributionRequest(BaseModel):
 
     Le comptable saisit :
     - family_id  : la famille qui cotise
-    - total_amount : la somme totale reçue pour tous les membres
+    - total_amount : somme totale reçue. Optionnel en mode fixe (la
+                     plateforme le calcule à partir des catégories des
+                     membres encore éligibles). Obligatoire en mode
+                     libre. Si fourni en fixe et différent du calcul,
+                     la demande est refusée.
     - contribution_month / year : optionnels (défaut = mois courant)
 
     La plateforme divise total_amount par le nombre de membres actifs
@@ -59,13 +63,15 @@ class FamilyContributionRequest(BaseModel):
     """
 
     family_id: str
-    total_amount: float
+    total_amount: float | None = None
     contribution_month: int | None = None
     contribution_year: int | None = None
 
     @field_validator("total_amount")
     @classmethod
-    def amount_positive(cls, v: float) -> float:
+    def amount_positive(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
         if v <= 0:
             raise ValueError("Le montant doit être supérieur à zéro")
         return v

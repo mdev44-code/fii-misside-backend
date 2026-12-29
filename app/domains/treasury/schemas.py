@@ -201,10 +201,17 @@ class TreasurySummaryResponse(BaseModel):
 
 
 class ArrearsMonth(BaseModel):
-    """Un mois dû (strictement antérieur au mois en cours)."""
+    """Un mois dû (strictement antérieur au mois en cours).
+
+    ``mode`` et ``expected_amount`` sont une photo de l'échéance au
+    moment du calcul : en mode fixe pour un membre classé,
+    ``expected_amount`` donne le montant exact qu'il devra régler.
+    """
 
     month: int
     year: int
+    mode: str
+    expected_amount: float | None
 
 
 class ArrearsMemberResponse(BaseModel):
@@ -265,15 +272,20 @@ class ArrearsMonthPayment(BaseModel):
 class ArrearsPaymentRequest(BaseModel):
     """Corps de ``POST /treasury/arrears``.
 
-    member_id : UUID du membre actif qui règle ses arriérés.
-    months    : liste non vide des mois à régler ; en mode libre chaque
-                mois DOIT avoir un ``amount`` positif ; en mode fixe les
-                montants envoyés sont ignorés et le montant fixe courant
-                est appliqué partout.
+    member_id       : UUID du membre actif qui règle ses arriérés.
+    months          : liste non vide des mois à régler ; en mode libre
+                      chaque mois DOIT avoir un ``amount`` positif ; en
+                      mode fixe les montants client sont ignorés et le
+                      montant de l'échéance s'applique.
+    include_current : si true, ajoute dans la MÊME transaction SQL le
+                      règlement du mois en cours (sous forme d'une
+                      opération ``deposit`` distincte). N'est accepté
+                      QUE si toutes les dettes du membre sont incluses.
     """
 
     member_id: str
     months: list[ArrearsMonthPayment]
+    include_current: bool = False
 
     @field_validator("months")
     @classmethod

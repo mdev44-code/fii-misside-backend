@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.domains.auth.sessions import session_store
+from app.domains.contributions.dues import delete_current_due_if_unpaid, ensure_dues
 from app.domains.members.schemas import (
     CreateGroupInviteRequest,
     GroupInviteResponse,
@@ -164,16 +165,37 @@ class MemberService:
         new_status: str,
         updated_by: Member,
     ) -> MemberResponse:
-        """Change le statut d'un membre (active/inactive/suspended)."""
+        """Change le statut d'un membre (active/inactive/suspended).
+
+        - AVANT toute mutation : ``ensure_dues`` est appelée pour garder
+          la table d'échéances cohérente (snapshot propre pour les
+          décisions qui suivent).
+        - Si la transition va vers ``active`` depuis un état non-actif,
+          on pose ``last_activated_at = now``. Ce tampon permet à
+          ``ensure_dues`` de ne pas rattraper la période d'inactivité du
+          membre lors de son prochain appel.
+        - Si la transition quitte ``active``, on supprime son échéance
+          du mois en cours si elle est impayée et on révoque ses sessions.
+        """
+        await ensure_dues(self._db)
         member = await self._get_member_or_404(member_id)
         old_status = member.status
+
+        now = datetime.now(UTC)
+        reactivating = old_status != MemberStatus.ACTIVE and new_status == MemberStatus.ACTIVE
         member.status = new_status
+        if reactivating:
+            member.last_activated_at = now
         await self._db.flush()
 
-        # Quand un membre n'est plus actif, on révoque TOUTES ses sessions :
-        # le jeton d'accès devient immédiatement invalide sur chaque appareil.
         if new_status != MemberStatus.ACTIVE:
             await session_store.revoke_all_for_member(str(member.id))
+            await delete_current_due_if_unpaid(self._db, member_id=member.id)
+        elif reactivating:
+            # Génère immédiatement le mois en cours pour le réactivé ;
+            # les mois antérieurs à ``last_activated_at`` sont ignorés
+            # par ``ensure_dues`` grâce à ``_member_start``.
+            await ensure_dues(self._db)
 
         await self._log_with_diff(
             updated_by.id,

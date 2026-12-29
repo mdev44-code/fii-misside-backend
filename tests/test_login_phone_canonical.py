@@ -159,7 +159,5 @@ async def test_login_invalid_phone_counter_uses_cleaned_text(fake_redis) -> None
 async def test_login_email_still_lowercased_and_stripped(fake_redis) -> None:
     svc = _build_service(member=None)
     with pytest.raises(UnauthorizedError):
-        await svc.login(
-            LoginRequest(identifier="  Alice@Example.COM ", password="bad")
-        )
+        await svc.login(LoginRequest(identifier="  Alice@Example.COM ", password="bad"))
     svc._get_by_identifier.assert_awaited_once_with("alice@example.com")
