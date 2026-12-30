@@ -932,9 +932,7 @@ class ContributionService:
             # on ne modifie pas la ligne ``contribution_dues`` en base.
             if month_mode == "fixed" and due.expected_amount is not None:
                 member_expected: float | None = float(due.expected_amount)
-                member_category_id: str | None = (
-                    str(due.category_id) if due.category_id else None
-                )
+                member_category_id: str | None = str(due.category_id) if due.category_id else None
                 member_category_name: str | None = due.category_name
                 expected_total += member_expected
                 expected_has_value = True
