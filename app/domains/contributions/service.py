@@ -803,6 +803,17 @@ class ContributionService:
                 continue
             months_meta[(y, m)] = mode
 
+        # Mois en cours : son mode vient du réglage courant de l'association,
+        # pas des échéances. Sinon, après un retour fixed → free, les lignes
+        # déjà payées gardent ``mode="fixed"`` et feraient apparaître un
+        # attendu fantôme pour le mois en cours.
+        settings_result = await self._db.execute(select(AssociationSettings))
+        asso_settings = settings_result.scalar_one_or_none()
+        current_mode = asso_settings.contribution_mode if asso_settings else "free"
+        current_key = (now.year, now.month)
+        if current_key in months_meta:
+            months_meta[current_key] = current_mode
+
         # Comptes par mois (total_count = nb d'échéances générées).
         total_counts_rows = await self._db.execute(
             select(
@@ -845,7 +856,6 @@ class ContributionService:
                 float(s) if non_null_count and int(non_null_count) > 0 else None
             )
 
-        current_key = (now.year, now.month)
         items: list[MonthSummaryResponse] = []
         for (y, m), mode in months_meta.items():
             total = total_counts.get((y, m), 0)
@@ -903,13 +913,35 @@ class ContributionService:
         expected_has_value = False
         paid_count = 0
 
-        month_mode = rows[0][0].mode if rows else "free"
+        # Mode du mois : même règle que ``list_months``. Pour le mois en
+        # cours, on prend le réglage courant de l'association (après un
+        # retour fixed → free, les lignes déjà payées gardent mode="fixed"
+        # en base — c'est l'ancienne première ligne qui faisait fuiter un
+        # attendu fantôme). Pour un mois passé, ``fixed`` dès qu'au moins
+        # une échéance est en fixed.
+        if is_current:
+            settings_result = await self._db.execute(select(AssociationSettings))
+            asso_settings = settings_result.scalar_one_or_none()
+            month_mode = asso_settings.contribution_mode if asso_settings else "free"
+        else:
+            month_mode = "fixed" if any(due.mode == "fixed" for due, _ in rows) else "free"
 
         for due, member in rows:
             contrib = contribs_map.get(member.id)
-            if due.expected_amount is not None:
-                expected_total += float(due.expected_amount)
+            # En free, aucun attendu / aucune catégorie n'est exposé —
+            # on ne modifie pas la ligne ``contribution_dues`` en base.
+            if month_mode == "fixed" and due.expected_amount is not None:
+                member_expected: float | None = float(due.expected_amount)
+                member_category_id: str | None = (
+                    str(due.category_id) if due.category_id else None
+                )
+                member_category_name: str | None = due.category_name
+                expected_total += member_expected
                 expected_has_value = True
+            else:
+                member_expected = None
+                member_category_id = None
+                member_category_name = None
 
             status_str, paid_amount, paid_late, confirmed_at = _compute_month_status(
                 contrib,
@@ -927,11 +959,9 @@ class ContributionService:
                     member_id=str(member.id),
                     full_name=member.full_name,
                     phone_number=member.phone_number,
-                    category_id=(str(due.category_id) if due.category_id else None),
-                    category_name=due.category_name,
-                    expected_amount=(
-                        float(due.expected_amount) if due.expected_amount is not None else None
-                    ),
+                    category_id=member_category_id,
+                    category_name=member_category_name,
+                    expected_amount=member_expected,
                     paid_amount=paid_amount,
                     status=status_str,
                     paid_late=paid_late,
