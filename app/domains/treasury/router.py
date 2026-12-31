@@ -15,10 +15,12 @@ La transparence financière est un choix délibéré :
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_current_member
+from app.domains.notifications.push import dispatcher as push_dispatcher
+from app.domains.notifications.push import service as push_service
 from app.domains.treasury.schemas import (
     ArrearsPaymentRequest,
     ConfirmDepositRequest,
@@ -112,6 +114,7 @@ async def get_eligible(
 @router.post("/deposit", dependencies=[Depends(require_treasurer)])
 async def confirm_deposit(
     data: ConfirmDepositRequest,
+    background_tasks: BackgroundTasks,
     current_member=Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
 ):
@@ -126,6 +129,19 @@ async def confirm_deposit(
         treasurer=current_member,
     )
 
+    # Commit AVANT de planifier le push : les ``BackgroundTasks`` de
+    # Starlette tournent avant la clôture de ``get_db`` (donc avant son
+    # ``session.commit()`` implicite), si bien que le push partirait sur
+    # un état qui pourrait encore être annulé. On commit ici pour que le
+    # push ne reflète que ce qui est réellement persisté. Si ``commit``
+    # lève, les tâches de fond ne sont jamais ajoutées : pas de push.
+    await db.commit()
+
+    background_tasks.add_task(
+        push_dispatcher.push_to_all_active,
+        push_service.contribution_text(data.amount),
+    )
+
     return success_response(
         data=transaction.model_dump(),
         message=(
@@ -138,6 +154,7 @@ async def confirm_deposit(
 @router.post("/expense", dependencies=[Depends(require_treasurer)])
 async def record_expense(
     data: ExpenseRequest,
+    background_tasks: BackgroundTasks,
     current_member=Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
 ):
@@ -149,6 +166,15 @@ async def record_expense(
     transaction = await service.record_expense(
         data=data,
         treasurer=current_member,
+    )
+
+    # Même raison que ``confirm_deposit`` : on commit AVANT de planifier
+    # la tâche de fond, pour que le push ne fuite jamais un état annulé.
+    await db.commit()
+
+    background_tasks.add_task(
+        push_dispatcher.push_to_all_active,
+        push_service.expense_text(data.amount),
     )
 
     return success_response(
@@ -180,6 +206,7 @@ async def get_arrears(
 @router.post("/arrears", dependencies=[Depends(require_treasurer)])
 async def record_arrears(
     data: ArrearsPaymentRequest,
+    background_tasks: BackgroundTasks,
     current_member=Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
 ):
@@ -193,6 +220,16 @@ async def record_arrears(
     """
     service = TreasuryService(db)
     result = await service.record_arrears(data=data, treasurer=current_member)
+
+    # Commit AVANT la tâche de fond : même raison que ``confirm_deposit``.
+    await db.commit()
+
+    # Un seul push pour TOUTE l'opération d'arriérés (y compris si le mois
+    # en cours est inclus via ``include_current``) — montant = total.
+    background_tasks.add_task(
+        push_dispatcher.push_to_all_active,
+        push_service.arrears_text(result.total_amount),
+    )
 
     return success_response(
         data=result.model_dump(),

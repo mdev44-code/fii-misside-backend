@@ -553,6 +553,55 @@ class BroadcastRead(Base):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# PUSH SUBSCRIPTION — Abonnement Web Push d'un appareil
+# ─────────────────────────────────────────────────────────────────────────────
+class PushSubscription(Base, UUIDMixin):
+    __tablename__ = "push_subscriptions"
+
+    # ``endpoint`` est l'URL d'envoi retournée par le service push du navigateur
+    # (FCM, Mozilla, Apple, WNS). Chaque navigateur/appareil a son endpoint :
+    # un membre peut en avoir plusieurs (téléphone + ordinateur). L'unicité
+    # sur ``endpoint`` permet de réattribuer un abonnement existant au membre
+    # connecté quand un même appareil est réutilisé par une autre personne.
+    endpoint: Mapped[str] = mapped_column(String(1000), unique=True, nullable=False)
+
+    # Clés cryptographiques du client (base64url). Longueurs standard :
+    # p256dh fait 87 caractères encodés, auth en fait 22 — on garde une marge
+    # pour éviter tout refus d'enregistrement sur des variantes mineures.
+    p256dh: Mapped[str] = mapped_column(String(255), nullable=False)
+    auth: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    member_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("members.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+    # Dernier envoi réussi — utile pour détecter des abonnements morts.
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    member: Mapped["Member"] = relationship("Member", foreign_keys=[member_id])
+
+    def __repr__(self) -> str:
+        return f"<PushSubscription member={self.member_id} id={self.id}>"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # FAMILY — Regroupement de membres d'une même famille
 # ─────────────────────────────────────────────────────────────────────────────
 class Family(Base, UUIDMixin, TimestampMixin):

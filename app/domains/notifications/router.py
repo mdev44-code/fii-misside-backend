@@ -19,11 +19,17 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_current_member
+from app.domains.notifications.push.router import router as push_router
 from app.domains.notifications.service import NotificationService
 from app.infrastructure.database.session import get_db
 from app.shared.response import success_response
 
 router = APIRouter()
+
+# Sous-router Web Push monté sous /notifications/push/*. Placé en tête
+# pour que les routes typées (public-key, subscriptions) soient matchées
+# avant le pattern générique ``/{notification_id}/read``.
+router.include_router(push_router, prefix="/push")
 
 
 @router.get("")

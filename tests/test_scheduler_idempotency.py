@@ -20,8 +20,23 @@ from uuid import uuid4
 
 import pytest
 
+from app.config import settings
 from app.domains.notifications.service import NotificationService
 from app.infrastructure.scheduler import jobs
+
+
+@pytest.fixture(autouse=True)
+def _disable_push(monkeypatch):
+    """Les tests de ce fichier ciblent la logique de broadcast in-app.
+
+    Le canal Web Push est ajouté au job de rappel après le commit : on
+    le désactive via les clés VAPID pour que le planificateur ne touche
+    plus à ``AsyncSessionLocal`` après la création du broadcast — sinon
+    la fausse session FIFO de ces tests déborderait.
+    """
+    monkeypatch.setattr(settings, "vapid_public_key", "")
+    monkeypatch.setattr(settings, "vapid_private_key", "")
+    monkeypatch.setattr(settings, "vapid_subject", "")
 
 
 class _FakeAsyncSession:
