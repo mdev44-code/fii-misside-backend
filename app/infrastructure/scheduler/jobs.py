@@ -26,6 +26,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.domains.contributions.dues import ensure_dues_from_sql
+from app.domains.notifications.push import service as push_service
+from app.domains.notifications.push.dispatcher import push_to_members
+from app.domains.notifications.push.service import WebPushService
 from app.domains.notifications.service import NotificationService
 from app.infrastructure.database.models import BroadcastNotification
 from app.infrastructure.database.session import AsyncSessionLocal
@@ -98,6 +101,8 @@ async def send_contribution_reminder_broadcast() -> None:
         f"{now_dakar.strftime('%d/%m/%Y %H:%M')} (Africa/Dakar)"
     )
 
+    created = False
+
     async with AsyncSessionLocal() as db:
         try:
             # Garde-fou : une diffusion du jour existe-t-elle déjà ?
@@ -117,11 +122,34 @@ async def send_contribution_reminder_broadcast() -> None:
             )
 
             await db.commit()
+            created = True
             print("✅ Broadcast rappel cotisation créé avec succès")
 
         except Exception as e:
             await db.rollback()
             print(f"❌ Erreur dans le job de rappel : {e}")
+
+    # Push UNIQUEMENT si le broadcast a été créé — jamais si le garde-fou
+    # a bloqué le second déclenchement. Court-circuit si le canal Web Push
+    # est désactivé (clés VAPID absentes) : on n'ouvre même pas de session
+    # pour calculer la liste des destinataires. La panne du calcul ou de
+    # l'envoi ne doit jamais faire échouer le job (le broadcast in-app est
+    # déjà committé et c'est le canal autoritatif).
+    if created and settings.push_enabled:
+        try:
+            async with AsyncSessionLocal() as db:
+                push_svc = WebPushService(db)
+                recipient_ids = await push_svc.list_reminder_recipient_ids(
+                    month=now_dakar.month,
+                    year=now_dakar.year,
+                )
+            if recipient_ids:
+                await push_to_members(
+                    recipient_ids,
+                    push_service.reminder_text(now_dakar.month),
+                )
+        except Exception as e:  # noqa: BLE001
+            print(f"⚠️ Rappel push : échec silencieux ({type(e).__name__}: {e})")
 
 
 async def run_ensure_dues() -> None:

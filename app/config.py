@@ -117,6 +117,20 @@ class Settings(BaseSettings):
     smtp_from_name: str = Field(default="Fii Misside", env="SMTP_FROM_NAME")
     smtp_use_tls: bool = Field(default=True, env="SMTP_USE_TLS")
 
+    # ── Notifications Web Push (VAPID) ─────────────────────────────────────────
+    # Clés VAPID générées hors de l'application (ex : `vapid --gen` ou le script
+    # `web-push generate-vapid-keys`). Laisser vide pour désactiver le push —
+    # le canal reste inerte, aucune route n'échoue mais aucun envoi n'est tenté.
+    # La clé privée n'est jamais journalisée, les endpoints non plus (cf.
+    # ``app/domains/notifications/push/service.py``).
+    # VAPID_PUBLIC_KEY : clé publique base64url (format uncompressed P-256 65B)
+    # VAPID_PRIVATE_KEY : clé privée base64url
+    # VAPID_SUBJECT    : mailto: ou URL d'identification de l'émetteur ; requis
+    #                     par les services push (FCM, Mozilla, Apple, WNS).
+    vapid_public_key: str = ""
+    vapid_private_key: str = ""
+    vapid_subject: str = ""
+
     # ── Admin initial ─────────────────────────────────────────────────────────
     first_admin_phone: str = ""
     first_admin_email: str = ""
@@ -252,6 +266,20 @@ class Settings(BaseSettings):
     def passive_paths_set(self) -> frozenset[str]:
         """Retourne les chemins passifs sous forme d'ensemble, vides ignorés."""
         return frozenset(p.strip() for p in self.session_passive_paths.split(",") if p.strip())
+
+    @property
+    def push_enabled(self) -> bool:
+        """Vrai si les trois clés VAPID sont renseignées.
+
+        Évite d'exposer des routes qui échoueraient sans clés configurées
+        et court-circuite l'envoi côté service — tout reste silencieux
+        sans lever d'exception si la configuration est absente.
+        """
+        return bool(
+            self.vapid_public_key.strip()
+            and self.vapid_private_key.strip()
+            and self.vapid_subject.strip()
+        )
 
     @property
     def phone_allowed_regions_set(self) -> frozenset[str]:

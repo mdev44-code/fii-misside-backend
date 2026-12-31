@@ -15,10 +15,12 @@ La transparence financière est un choix délibéré :
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_current_member
+from app.domains.notifications.push import dispatcher as push_dispatcher
+from app.domains.notifications.push import service as push_service
 from app.domains.treasury.schemas import (
     ArrearsPaymentRequest,
     ConfirmDepositRequest,
@@ -112,6 +114,7 @@ async def get_eligible(
 @router.post("/deposit", dependencies=[Depends(require_treasurer)])
 async def confirm_deposit(
     data: ConfirmDepositRequest,
+    background_tasks: BackgroundTasks,
     current_member=Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
 ):
@@ -126,6 +129,14 @@ async def confirm_deposit(
         treasurer=current_member,
     )
 
+    # Push post-commit : FastAPI exécute les background tasks APRÈS
+    # l'envoi de la réponse, donc après le commit de ``get_db``. Si
+    # ``confirm_deposit`` lève, on n'arrive jamais ici : pas de push.
+    background_tasks.add_task(
+        push_dispatcher.push_to_all_active,
+        push_service.contribution_text(data.amount),
+    )
+
     return success_response(
         data=transaction.model_dump(),
         message=(
@@ -138,6 +149,7 @@ async def confirm_deposit(
 @router.post("/expense", dependencies=[Depends(require_treasurer)])
 async def record_expense(
     data: ExpenseRequest,
+    background_tasks: BackgroundTasks,
     current_member=Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
 ):
@@ -149,6 +161,11 @@ async def record_expense(
     transaction = await service.record_expense(
         data=data,
         treasurer=current_member,
+    )
+
+    background_tasks.add_task(
+        push_dispatcher.push_to_all_active,
+        push_service.expense_text(data.amount),
     )
 
     return success_response(
@@ -180,6 +197,7 @@ async def get_arrears(
 @router.post("/arrears", dependencies=[Depends(require_treasurer)])
 async def record_arrears(
     data: ArrearsPaymentRequest,
+    background_tasks: BackgroundTasks,
     current_member=Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
 ):
@@ -193,6 +211,13 @@ async def record_arrears(
     """
     service = TreasuryService(db)
     result = await service.record_arrears(data=data, treasurer=current_member)
+
+    # Un seul push pour TOUTE l'opération d'arriérés (y compris si le mois
+    # en cours est inclus via ``include_current``) — montant = total.
+    background_tasks.add_task(
+        push_dispatcher.push_to_all_active,
+        push_service.arrears_text(result.total_amount),
+    )
 
     return success_response(
         data=result.model_dump(),

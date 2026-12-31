@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_current_member
@@ -9,6 +9,8 @@ from app.domains.families.schemas import (
     UpdateFamilyRequest,
 )
 from app.domains.families.service import FamilyService
+from app.domains.notifications.push import dispatcher as push_dispatcher
+from app.domains.notifications.push import service as push_service
 from app.infrastructure.database.session import get_db
 from app.infrastructure.security.permissions import (
     require_admin,
@@ -178,6 +180,7 @@ async def remove_family_member(
 async def add_family_contribution(
     family_id: str,
     data: FamilyContributionRequest,
+    background_tasks: BackgroundTasks,
     current_member=Depends(get_current_member),
     db: AsyncSession = Depends(get_db),
 ):
@@ -194,6 +197,14 @@ async def add_family_contribution(
     service = FamilyService(db)
     result = await service.add_family_contribution(data, treasurer=current_member)
     await db.commit()
+
+    # Push post-commit : même formule que les cotisations individuelles,
+    # montant = total reçu pour la famille (le détail par membre reste
+    # dans la carte in-app).
+    background_tasks.add_task(
+        push_dispatcher.push_to_all_active,
+        push_service.contribution_text(result.total_amount),
+    )
 
     return success_response(
         data=result.model_dump(),
