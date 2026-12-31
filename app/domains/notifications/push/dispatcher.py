@@ -1,10 +1,13 @@
 """push/dispatcher.py — Planification des envois en arrière-plan.
 
 Le dispatcher découple **ce qu'on envoie** (texte, destinataires) de
-**quand on l'envoie** (après le commit, hors de la boucle de la requête).
-FastAPI expose ``BackgroundTasks`` : les tâches ajoutées à un
-``Response`` s'exécutent après que la réponse a été renvoyée au client,
-et donc après le commit effectué dans ``get_db``.
+**quand on l'envoie** (hors de la boucle de la requête, après que
+l'appelant a committé). Les ``BackgroundTasks`` de Starlette tournent
+AVANT la clôture de ``get_db`` : le ``session.commit()`` implicite de
+cette dépendance se produit APRÈS les tâches. Le router appelant doit
+donc faire ``await db.commit()`` LUI-MÊME avant ``add_task`` — comme
+dans ``families/router.py`` et désormais ``treasury/router.py`` — pour
+que le push ne reflète jamais un état qu'un rollback pourrait annuler.
 
 Règle principale : jamais un appel bloquant ni une levée d'exception
 depuis une tâche de push ne doit faire échouer l'opération métier. On

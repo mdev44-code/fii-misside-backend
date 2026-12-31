@@ -139,23 +139,42 @@ def _make_app(current_member: _FakeMember, db: _QueueDB) -> TestClient:
 
 def test_contribution_text_has_no_name_or_reason() -> None:
     txt = contribution_text(12_500)
-    assert txt == "Nouvelle cotisation : 12,500 FCFA"
+    # Les milliers sont séparés par une espace, pas par la virgule.
+    assert txt == "Nouvelle cotisation : 12 500 FCFA"
+    assert "," not in txt
     assert "Alice" not in txt
     assert "famille" not in txt.lower()
 
 
 def test_arrears_text_single_push_for_batch() -> None:
     txt = arrears_text(45_000)
-    assert txt == "Règlement arriéré : 45,000 FCFA"
+    assert txt == "Règlement arriéré : 45 000 FCFA"
+    assert "," not in txt
     for banned in ("mois", "Alice", "membre"):
         assert banned not in txt
 
 
 def test_expense_text_has_no_description() -> None:
     txt = expense_text(7_000)
-    assert txt == "Nouvelle dépense : 7,000 FCFA"
+    assert txt == "Nouvelle dépense : 7 000 FCFA"
+    assert "," not in txt
     for banned in ("pour", "projet", "motif", "description"):
         assert banned not in txt.lower()
+
+
+def test_push_texts_use_space_thousands_separator() -> None:
+    """Séparateur de milliers : espace, pas virgule.
+
+    Garantit qu'on ne régresse pas vers ``5,000 FCFA`` ni une variante
+    américaine : le canal push adresse un public francophone.
+    """
+    for txt in (
+        contribution_text(5_000),
+        arrears_text(5_000),
+        expense_text(5_000),
+    ):
+        assert "5 000" in txt
+        assert "5,000" not in txt
 
 
 def test_reminder_text_includes_month_name() -> None:
@@ -272,6 +291,74 @@ def test_subscribe_rejects_oversize_fields(enable_push) -> None:
         },
     )
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        # Contournement classique : urlparse voit ``x.push.apple.com`` mais
+        # requests envoie en réalité vers ``127.0.0.1:6379`` (redis local).
+        "https://127.0.0.1:6379\\@x.push.apple.com/a",
+        # Même attaque sur un hôte imité de FCM.
+        "https://evil.example\\@fcm.googleapis.com/a",
+        # Userinfo bidon sur un hôte connu : refus défense en profondeur.
+        "https://evil@fcm.googleapis.com/fcm/send/abc",
+        # Caractères de contrôle et espace dans l'URL.
+        "https://fcm.googleapis.com/fcm/send/\nabc",
+        "https://fcm.googleapis.com/fcm/send/ abc",
+        # Port non standard : seuls omis ou 443 sont acceptés.
+        "https://fcm.googleapis.com:8443/fcm/send/abc",
+        "https://fcm.googleapis.com:80/fcm/send/abc",
+    ],
+)
+def test_subscribe_rejects_endpoint_bypass_attempts(
+    enable_push,
+    endpoint: str,
+) -> None:
+    """Défense contre le contournement du filtre d'hôte via userinfo ou port."""
+    member = _FakeMember()
+    db = _QueueDB()
+    client = _make_app(member, db)
+    response = client.post(
+        "/notifications/push/subscriptions",
+        json={
+            "endpoint": endpoint,
+            "keys": {"p256dh": "P" * 40, "auth": "A" * 16},
+        },
+    )
+    assert response.status_code == 422, (
+        f"Endpoint refusé attendu pour {endpoint!r} : {response.status_code} {response.text}"
+    )
+
+
+def test_subscribe_accepts_explicit_port_443(enable_push) -> None:
+    """Le port 443 explicite reste accepté — c'est le port HTTPS standard."""
+    member = _FakeMember()
+    db = _QueueDB(results=[None])
+    client = _make_app(member, db)
+    response = client.post(
+        "/notifications/push/subscriptions",
+        json={
+            "endpoint": "https://fcm.googleapis.com:443/fcm/send/abc",
+            "keys": {"p256dh": "P" * 40, "auth": "A" * 16},
+        },
+    )
+    assert response.status_code == 201, response.text
+
+
+def test_endpoint_parse_url_matches_requests_destination() -> None:
+    """Vérifie que le parseur utilisé (urllib3.util.parse_url) attribue
+    bien l'hôte réel ciblé par ``requests`` pour l'endpoint piégé.
+
+    Si cette invariant tombe un jour (upgrade d'urllib3), le filtre
+    deviendrait vulnérable : on documente le contrat explicitement.
+    """
+    from urllib3.util import parse_url
+
+    trap = "https://127.0.0.1:6379\\@x.push.apple.com/a"
+    parsed = parse_url(trap)
+    assert parsed.host == "127.0.0.1"
+    assert parsed.port == 6379
 
 
 def test_subscribe_reassigns_known_endpoint_to_current_member(enable_push) -> None:
@@ -556,6 +643,100 @@ async def test_no_push_when_operation_fails(monkeypatch) -> None:
         bg.add_task(lambda: None)  # jamais atteint
 
     assert len(bg.tasks) == 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 9bis. Commit AVANT la planification du push (treasury)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+async def test_treasury_deposit_commits_before_scheduling_push(
+    enable_push,
+    monkeypatch,
+) -> None:
+    """La route deposit doit appeler ``db.commit()`` AVANT ``add_task``.
+
+    Dans Starlette, les ``BackgroundTasks`` tournent avant la fermeture
+    des dépendances générateurs ``get_db`` : sans un commit explicite
+    dans la route, le push partirait sur un état encore susceptible
+    d'être annulé par la dépendance (rollback sur exception post-add).
+
+    On trace l'ordre : ``add_task`` doit APPARAÎTRE strictement après
+    ``commit`` dans la chronologie des appels à la session.
+    """
+    from app.domains.treasury.router import router as treasury_router
+    from app.infrastructure.security.permissions import require_treasurer
+
+    events: list[str] = []
+
+    class _TracingDB:
+        async def commit(self) -> None:
+            events.append("commit")
+
+        async def rollback(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def flush(self) -> None:
+            pass
+
+        async def execute(self, _stmt):
+            result = MagicMock()
+            result.scalar_one_or_none.return_value = None
+            return result
+
+        def add(self, _obj) -> None:
+            pass
+
+    db = _TracingDB()
+    treasurer = _FakeMember(role=Role.TREASURER.value)
+
+    # Court-circuite le service treasury pour isoler la question du commit.
+    class _FakeTx:
+        balance_after = 1000.0
+
+        def model_dump(self) -> dict:
+            return {"balance_after": 1000.0}
+
+    async def _fake_confirm_deposit(self, *, data, treasurer):  # noqa: ARG001
+        return _FakeTx()
+
+    monkeypatch.setattr(
+        "app.domains.treasury.service.TreasuryService.confirm_deposit",
+        _fake_confirm_deposit,
+    )
+
+    # Trace les background tasks : enregistre un event dès l'ajout.
+    from fastapi import BackgroundTasks
+
+    original_add_task = BackgroundTasks.add_task
+
+    def _traced_add_task(self, func, *args, **kwargs):
+        events.append("add_task")
+        return original_add_task(self, func, *args, **kwargs)
+
+    monkeypatch.setattr(BackgroundTasks, "add_task", _traced_add_task)
+
+    app = FastAPI()
+    app.include_router(treasury_router, prefix="/treasury")
+    app.dependency_overrides[get_current_member] = lambda: treasurer
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[require_treasurer] = lambda: None
+
+    client = TestClient(app)
+    response = client.post(
+        "/treasury/deposit",
+        json={"member_id": str(uuid.uuid4()), "amount": 1000.0},
+    )
+    assert response.status_code == 200, response.text
+
+    # L'event commit doit strictement précéder add_task.
+    assert "commit" in events and "add_task" in events
+    assert events.index("commit") < events.index("add_task"), (
+        f"Commit doit précéder add_task : {events}"
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────

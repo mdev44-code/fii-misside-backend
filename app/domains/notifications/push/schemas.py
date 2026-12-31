@@ -4,14 +4,21 @@ La validation côté schéma couvre :
   - le préfixe https:// obligatoire ;
   - les hôtes connus (FCM, Mozilla, Apple, WNS) ;
   - des longueurs maximales strictes pour éviter qu'un abonnement
-    malveillant ne gonfle la table ou ne déborde les colonnes.
+    malveillant ne gonfle la table ou ne déborde les colonnes ;
+  - un filtre anti-contournement : ``urllib.parse.urlparse`` traite
+    ``https://127.0.0.1:6379\\@x.push.apple.com/a`` comme s'il pointait
+    vers ``x.push.apple.com`` alors que ``requests`` (et donc
+    ``pywebpush``) envoie vers ``127.0.0.1:6379``. On refuse donc tout
+    caractère louche (``\\``, ``@``, espace, caractère de contrôle),
+    puis on repasse l'URL par ``urllib3.util.parse_url`` — le même
+    parseur que ``requests`` — et on n'autorise que ``https`` sans port
+    ou avec le port 443 explicite.
 """
 
 from __future__ import annotations
 
-from urllib.parse import urlparse
-
 from pydantic import BaseModel, Field, field_validator
+from urllib3.util import parse_url
 
 # Hôtes acceptés pour la colonne ``endpoint``. Le service push d'Apple
 # utilise des sous-domaines régionaux (``api.push.apple.com``,
@@ -33,15 +40,44 @@ _MAX_ENDPOINT_LEN = 1000
 _MAX_P256DH_LEN = 255
 _MAX_AUTH_LEN = 255
 
+# Caractères qui ouvrent la porte aux contournements de parseur :
+#   - ``\`` : certains parseurs confondent userinfo et host ;
+#   - ``@`` : userinfo — jamais présent dans un endpoint push légitime ;
+#   - espace : jamais présent non plus, mais certains parseurs le tolèrent.
+_FORBIDDEN_CHARS: frozenset[str] = frozenset({"\\", "@", " "})
+
 
 def _endpoint_is_accepted(url: str) -> bool:
+    """Vrai si l'endpoint pointe sans ambiguïté vers un service push connu.
+
+    L'URL est d'abord inspectée caractère par caractère (refus si l'un
+    des ``_FORBIDDEN_CHARS`` ou n'importe quel caractère de contrôle y
+    figure), puis parsée avec ``parse_url`` (urllib3) — exactement le
+    même parseur que ``requests``, et donc que ``pywebpush``. Seules
+    les combinaisons ``scheme=https`` + port omis ou 443 + hôte connu
+    passent le filtre.
+    """
+    if not url:
+        return False
+    for ch in url:
+        if ch in _FORBIDDEN_CHARS:
+            return False
+        # ``ord(ch) < 0x20`` couvre \n, \r, \t, \0, etc. ; 0x7f = DEL.
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            return False
+
     try:
-        parsed = urlparse(url)
-    except ValueError:
+        parsed = parse_url(url)
+    except Exception:
         return False
-    if parsed.scheme != "https" or not parsed.netloc:
+
+    if parsed.scheme != "https":
         return False
-    host = parsed.hostname or ""
+    if parsed.port not in (None, 443):
+        return False
+    host = (parsed.host or "").lower()
+    if not host:
+        return False
     if host in _ALLOWED_EXACT_HOSTS:
         return True
     return any(host.endswith(suffix) for suffix in _ALLOWED_HOST_SUFFIXES)

@@ -141,23 +141,33 @@ _MONTH_NAMES = (
 )
 
 
+def _format_amount(amount: float) -> str:
+    """Formate un montant pour les textes push avec une espace entre les
+    milliers (``5 000``) plutôt que la virgule anglo-saxonne.
+
+    Utilisé uniquement pour le canal push : les notifications in-app
+    conservent leur format d'origine.
+    """
+    return f"{amount:,.0f}".replace(",", " ")
+
+
 def contribution_text(amount: float) -> str:
     """Cotisation individuelle ou familiale (même formule).
 
     Pas de nom de membre ni de famille — la carte in-app reste la source
     détaillée. Le push est une alerte, pas un détail.
     """
-    return f"Nouvelle cotisation : {amount:,.0f} FCFA"
+    return f"Nouvelle cotisation : {_format_amount(amount)} FCFA"
 
 
 def arrears_text(amount: float) -> str:
     """Règlement d'arriérés — montant total du batch (un seul push)."""
-    return f"Règlement arriéré : {amount:,.0f} FCFA"
+    return f"Règlement arriéré : {_format_amount(amount)} FCFA"
 
 
 def expense_text(amount: float) -> str:
     """Dépense enregistrée — aucun motif."""
-    return f"Nouvelle dépense : {amount:,.0f} FCFA"
+    return f"Nouvelle dépense : {_format_amount(amount)} FCFA"
 
 
 def reminder_text(month: int) -> str:
@@ -368,6 +378,11 @@ class WebPushService:
         """
         from pywebpush import WebPushException, webpush  # noqa: F401
 
+        # ``timeout`` est propagé à ``requests`` par ``pywebpush`` : garde-
+        # fou côté socket en complément de ``asyncio.wait_for`` autour du
+        # thread. Sans lui, un service push qui tient la connexion ouverte
+        # sans répondre finirait par être coupé seulement au niveau du thread,
+        # laissant une socket pendante.
         webpush(
             subscription_info={
                 "endpoint": subscription.endpoint,
@@ -380,6 +395,7 @@ class WebPushService:
             vapid_private_key=settings.vapid_private_key,
             vapid_claims={"sub": settings.vapid_subject},
             ttl=_PUSH_TTL_SECONDS,
+            timeout=_SEND_TIMEOUT_SECONDS,
         )
 
     async def _send_one(
