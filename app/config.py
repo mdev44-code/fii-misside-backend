@@ -90,8 +90,9 @@ class Settings(BaseSettings):
     # ── Cotisations ───────────────────────────────────────────────────────────
     contribution_mode: Literal["free", "fixed"] = "free"
     contribution_fixed_amount: int = 5000
-    contribution_reminder_start_day: int = 1
-    contribution_reminder_end_day: int = 15
+    # Jours du mois où le scheduler envoie le rappel (Africa/Dakar).
+    # Valeur par défaut : le 1er et le 10 du mois.
+    contribution_reminder_days: list[int] = [1, 10]
     contribution_reminder_hour: int = 9
 
     # ── Scheduler ─────────────────────────────────────────────────────────────

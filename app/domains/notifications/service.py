@@ -15,8 +15,12 @@ class NotificationService:
     # TEMPLATES DE MESSAGES
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _contribution_reminder_text(self, month: int, year: int, amount: float | None) -> str:
-        """Rappel mensuel de cotisation — déclenché automatiquement."""
+    def _contribution_reminder_text(self, month: int, year: int) -> str:
+        """Rappel mensuel de cotisation — déclenché automatiquement.
+
+        Le texte ne contient AUCUN montant, quel que soit le mode de
+        cotisation (``free`` ou ``fixed``).
+        """
         month_names = [
             "",
             "Janvier",
@@ -33,11 +37,6 @@ class NotificationService:
             "Décembre",
         ]
         month_name = month_names[month]
-        if amount:
-            return (
-                f"Rappel : la période de cotisation pour {month_name} {year} "
-                f"est ouverte. Montant : {amount:,.0f} FCFA. Pensez à cotiser avant le 15 !"
-            )
         return (
             f"Rappel : la période de cotisation pour {month_name} {year} "
             f"est ouverte. Pensez à cotiser avant le 15 !"
@@ -70,7 +69,6 @@ class NotificationService:
         self,
         month: int,
         year: int,
-        amount: float | None = None,
     ) -> None:
         """
         Rappel de cotisation mensuelle — broadcast commun.
@@ -78,9 +76,12 @@ class NotificationService:
         Appelé UNE SEULE FOIS par le scheduler (pas de boucle par membre).
         Crée un seul enregistrement dans broadcast_notifications.
 
+        Aucun montant n'est injecté dans le texte, quel que soit le mode
+        de cotisation en base.
+
         triggered_by = NULL car c'est automatique (pas d'action humaine).
         """
-        message = self._contribution_reminder_text(month, year, amount)
+        message = self._contribution_reminder_text(month, year)
         await self._create_broadcast(
             content=message,
             notification_type=NotificationType.CONTRIBUTION_REMINDER,

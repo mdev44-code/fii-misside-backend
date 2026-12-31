@@ -1,22 +1,26 @@
 """
-Garde-fou d'idempotence du rappel de cotisation (cf. MIGRATION_RENDER.md).
+Tests du job de rappel mensuel de cotisation.
 
-Deux comportements testés :
+Comportements couverts :
 
-1. deux appels le même jour (jour dans la fenêtre 1-15) → le service de
-   diffusion n'est appelé qu'une seule fois ; le second est ignoré par le
-   garde-fou ;
-2. un appel hors de la fenêtre de jours → aucune session DB ouverte, aucune
-   diffusion créée.
+1. Envoi uniquement le 1er et le 10 du mois (Africa/Dakar).
+2. Aucun envoi les 2, 9, 11 et 15 (jours hors liste).
+3. Protection contre le double envoi le même jour (garde-fou
+   d'idempotence déjà en place pendant un déploiement Render).
+4. Le texte diffusé ne contient AUCUN montant, même en mode ``fixed``
+   avec un ``fixed_amount`` renseigné en base (``AssociationSettings``).
 
 La session DB, le service de notifications et ``datetime.now`` sont
-mockés : le test se concentre sur la logique de contrôle du job.
+mockés : les tests se concentrent sur la logique du job, pas sur SQL.
 """
 
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import pytest
+
+from app.domains.notifications.service import NotificationService
 from app.infrastructure.scheduler import jobs
 
 
@@ -29,6 +33,7 @@ class _FakeAsyncSession:
         self.commits = 0
         self.rollbacks = 0
         self.closed = False
+        self.added: list = []
 
     async def __aenter__(self) -> "_FakeAsyncSession":
         return self
@@ -48,6 +53,12 @@ class _FakeAsyncSession:
 
     async def rollback(self) -> None:
         self.rollbacks += 1
+
+    def add(self, obj) -> None:
+        self.added.append(obj)
+
+    async def flush(self) -> None:
+        return None
 
 
 def _freeze_now(monkeypatch, *, day_utc: int) -> None:
@@ -69,8 +80,9 @@ def _freeze_now(monkeypatch, *, day_utc: int) -> None:
     monkeypatch.setattr(jobs, "datetime", _FrozenDatetime)
 
 
-async def test_outside_window_no_broadcast(monkeypatch) -> None:
-    """Jour 20 (hors [1-15]) → aucune session, aucun broadcast."""
+@pytest.mark.parametrize("day", [2, 9, 11, 15])
+async def test_no_broadcast_outside_scheduled_days(monkeypatch, day: int) -> None:
+    """Jours hors liste [1, 10] → aucune session, aucun broadcast."""
 
     service_mock = AsyncMock()
     monkeypatch.setattr(
@@ -82,7 +94,7 @@ async def test_outside_window_no_broadcast(monkeypatch) -> None:
     session_factory = MagicMock()
     monkeypatch.setattr(jobs, "AsyncSessionLocal", session_factory)
 
-    _freeze_now(monkeypatch, day_utc=20)
+    _freeze_now(monkeypatch, day_utc=day)
 
     await jobs.send_contribution_reminder_broadcast()
 
@@ -90,8 +102,9 @@ async def test_outside_window_no_broadcast(monkeypatch) -> None:
     session_factory.assert_not_called()
 
 
-async def test_two_calls_same_day_produce_one_broadcast(monkeypatch) -> None:
-    """Deux appels le jour 5 (dans la fenêtre) → une seule diffusion créée."""
+@pytest.mark.parametrize("day", [1, 10])
+async def test_broadcast_sent_on_scheduled_days(monkeypatch, day: int) -> None:
+    """Le 1er et le 10 → une diffusion est bien créée."""
 
     service_mock = AsyncMock()
     monkeypatch.setattr(
@@ -100,14 +113,43 @@ async def test_two_calls_same_day_produce_one_broadcast(monkeypatch) -> None:
         service_mock,
     )
 
-    # 1er appel : guard renvoie None (rien encore) + AssociationSettings None
-    # 2e appel : guard renvoie un UUID (une diffusion existe déjà) → skip
-    first_session = _FakeAsyncSession(execute_returns=[None, None])
+    # Guard renvoie None (rien encore dans la journée).
+    session = _FakeAsyncSession(execute_returns=[None])
+    monkeypatch.setattr(jobs, "AsyncSessionLocal", lambda: session)
+
+    _freeze_now(monkeypatch, day_utc=day)
+
+    await jobs.send_contribution_reminder_broadcast()
+
+    assert service_mock.call_count == 1
+    # Mois et année doivent être ceux du jour gelé (décembre 2026).
+    kwargs = service_mock.call_args.kwargs
+    assert kwargs["month"] == 12
+    assert kwargs["year"] == 2026
+    # Plus de paramètre ``amount`` : le texte n'affiche plus de montant.
+    assert "amount" not in kwargs
+    assert session.commits == 1
+    assert session.rollbacks == 0
+
+
+async def test_two_calls_same_day_produce_one_broadcast(monkeypatch) -> None:
+    """Deux appels le jour 10 → une seule diffusion créée (garde-fou)."""
+
+    service_mock = AsyncMock()
+    monkeypatch.setattr(
+        "app.domains.notifications.service.NotificationService."
+        "send_contribution_reminder_broadcast",
+        service_mock,
+    )
+
+    # 1er appel : guard renvoie None (rien encore).
+    # 2e appel : guard renvoie un UUID → une diffusion existe déjà, skip.
+    first_session = _FakeAsyncSession(execute_returns=[None])
     second_session = _FakeAsyncSession(execute_returns=[uuid4()])
     sessions_iter = iter([first_session, second_session])
     monkeypatch.setattr(jobs, "AsyncSessionLocal", lambda: next(sessions_iter))
 
-    _freeze_now(monkeypatch, day_utc=5)
+    _freeze_now(monkeypatch, day_utc=10)
 
     await jobs.send_contribution_reminder_broadcast()
     await jobs.send_contribution_reminder_broadcast()
@@ -121,3 +163,24 @@ async def test_two_calls_same_day_produce_one_broadcast(monkeypatch) -> None:
     assert second_session.commits == 0, (
         "Le second appel ne doit pas committer : il doit être ignoré par le garde-fou."
     )
+
+
+def test_reminder_text_never_includes_amount_in_fixed_mode() -> None:
+    """Mode ``fixed`` + ``fixed_amount`` en base → aucun montant dans le texte.
+
+    On exerce directement le service de notification pour couvrir le cas
+    où l'ancien chemin aurait pu injecter ``amount`` : plus aucun code
+    appelant ne doit faire fuiter de montant dans le rappel.
+    """
+    service = NotificationService(db=MagicMock())
+    text = service._contribution_reminder_text(month=12, year=2026)
+
+    assert text == (
+        "Rappel : la période de cotisation pour Décembre 2026 "
+        "est ouverte. Pensez à cotiser avant le 15 !"
+    )
+    # Aucun montant ne doit apparaître dans le texte.
+    assert "FCFA" not in text
+    assert "Montant" not in text
+    assert "5000" not in text
+    assert "5 000" not in text
